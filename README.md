@@ -6,14 +6,13 @@
 
 目前 UE 模組主要負責：
 
-1. 載入民雄鄉地形資料（DEM）。
-2. 讀取 PINN 輸出的淹水深度 GeoTIFF。
-3. 將 GeoTIFF 像素座標轉換為 Unreal Engine 世界座標。
-4. 根據 DEM 高程與淹水深度計算水面高度。
-5. 使用 C++ Procedural Mesh 動態建立水面。
-6. 將大型水面切分為多個 Mesh Chunk。
-7. 依序載入 21 個不同時間點的淹水預測結果。
-8. 使用 Unreal Engine Timer 控制水面動畫播放。
+1. 載入民雄鄉 DEM CSV 並建立地形 Mesh。
+2. 監測 PINN GUI 的模擬輸出資料夾，偵測新的 prediction 結果。
+3. 驗證連續產生的 frame CSV，並動態取得影格數量。
+4. 根據 DEM 高程與 CSV 水深資料計算水面高度。
+5. 使用 C++ Procedural Mesh 建立並分塊更新水面。
+6. 使用獨立的 Unreal Engine Timer 輪詢結果與播放淹水動畫。
+7. 保留 UE 透過 HTTP `/predict` 端點手動啟動模擬的功能。
 
 ### 1.1 開發環境
 
@@ -23,12 +22,14 @@
 | IDE | Visual Studio 2022 Community |
 | 專案名稱 | MyProject |
 | 程式語言 | C++ |
-| 地理資料處理函式庫 | GDAL |
+| 地理資料處理函式庫 | 專案含 GDAL 相依；目前 Actor 資料流程使用 CSV |
 | 地理座標系統 | TWD97 / TM2 zone 121 |
 | EPSG | EPSG:3826 |
 | 地形資料 | 民雄 20 m DEM |
-| 淹水預測資料 | PINN GeoTIFF |
+| 淹水預測資料 | PINN frame CSV |
 | 水面生成方式 | Procedural Mesh Component |
+| 自動同步方式 | 輪詢 GUI 輸出目錄 |
+| API | `http://127.0.0.1:8765` |
 | 動畫控制方式 | Unreal Engine Timer |
 
 ---
@@ -162,7 +163,7 @@ Minxiong_Map
 
 注意：
 
-1. `GeoTIFFReaderActor` 是負責讀取 GeoTIFF 與產生水面的主要 Actor。
+1. `GeoTIFFReaderActor` 是負責載入 DEM CSV、同步 PINN frame CSV 與產生水面的主要 Actor。
 2. `WaterMesh` 是掛在 `GeoTIFFReaderActor` 上的 Procedural Mesh Component。
 3. 其他水面區塊會透過 C++ 動態建立為額外的 Procedural Mesh Component。
 4. 動態建立的 Chunk 是 Actor 的 Components，不是獨立的 Level Actor，因此不一定會以獨立項目出現在 World Outliner。
@@ -259,31 +260,29 @@ Content/
 | 座標系統 | TWD97 / TM2 zone 121 |
 | EPSG | EPSG:3826 |
 | DEM 解析度 | 20 m |
-| DEM 格式 | GeoTIFF |
-| 淹水資料格式 | GeoTIFF |
+| DEM 格式 | CSV |
+| 淹水資料格式 | CSV |
 | 水深資料型態 | Float32 |
 | DEM 資料型態 | Float32 |
 
 ### 6.2 DEM 地形資料
 
-目前使用的 DEM：
+目前使用的 DEM CSV：
 
 ```text
-C:\Users\jeff2\processing\Minxiong_DEM_20m.tif
+C:\Users\jeff2\processing\Minxiong_DEM_Clipped.csv
 ```
 
 Raster 資訊：
 
 | 項目 | 數值 |
 |---|---|
-| Raster Width | 901 |
-| Raster Height | 701 |
+| Raster Width | 741 |
+| Raster Height | 480 |
 | Pixel Size X | 20 m |
 | Pixel Size Y | -20 m |
-| Data Type | Float32 |
+| 有效像素 | 212239 |
 | 座標系統 | EPSG:3826 |
-| 最低高程 | 0 m |
-| 最高高程 | 約 200.740 m |
 
 DEM 用來提供每個水面像素對應的地形高程。
 
@@ -309,37 +308,19 @@ const float WaterSurfaceZ =
 
 ### 6.3 水深資料與 DEM 的空間對應
 
-水深 GeoTIFF：
+水深 CSV Raster：
 
 ```text
 741 × 480
 ```
 
-DEM：
+DEM CSV：
 
 ```text
-901 × 701
+741 × 480
 ```
 
-兩者的 Raster 尺寸不同，因此不能直接使用相同的 Row、Col 索引讀取高程。
-
-目前透過 GeoTransform 將水深 Raster 像素中心轉換為實際地理座標，再對 DEM 進行雙線性內插。
-
-水深像素中心的地理座標：
-
-```cpp
-WorldX =
-    GeoTransform[0] +
-    (Col + 0.5) * GeoTransform[1] +
-    (Row + 0.5) * GeoTransform[2];
-
-WorldY =
-    GeoTransform[3] +
-    (Col + 0.5) * GeoTransform[4] +
-    (Row + 0.5) * GeoTransform[5];
-```
-
-再使用 DEM 的 GeoTransform 計算對應位置。
+CSV 影格包含 `row`、`col`、`x_m`、`y_m` 和 `depth_m` 欄位。水深以世界座標定位，程式使用 DEM 雙線性內插取得對應高程。
 
 目前已實作：
 
@@ -351,13 +332,13 @@ SampleTerrainBilinear(
 );
 ```
 
-這樣可以取得水深像素位置所對應的地形高程。
+此函式用 CSV 中的 `x_m`、`y_m` 座標取得對應地形高程。
 
 ---
 
 ## 7. GDAL 第三方函式庫設定
 
-本專案使用 GDAL 讀取 PINN 輸出的 GeoTIFF。
+本節記錄專案內既有的 GDAL/GeoTIFF 相依與舊資料流程。`GeoTIFFReaderActor` 目前的 DEM 與 PINN 動畫主要使用 CSV；一般 GUI 自動同步不需要讀取 GeoTIFF。
 
 ### 7.1 GDAL 安裝來源
 
@@ -488,16 +469,19 @@ Source/
 
 | 函式 | 功能 |
 |---|---|
-| `BeginPlay()` | 初始化 DEM 並開始動畫播放 |
-| `LoadGeoTIFF()` | 讀取指定的水深 GeoTIFF |
-| `LoadTerrainGeoTIFF()` | 載入 DEM |
+| `BeginPlay()` | 載入 DEM、生成地形並啟動 PINN 資料夾監測 |
+| `LoadTerrainCSV()` | 載入 DEM CSV |
+| `LoadWaterCSV()` | 讀取指定的水深 frame CSV |
 | `SampleTerrainBilinear()` | 使用雙線性內插取得地形高程 |
-| `RasterPixelToLocalUE()` | 將 Raster 像素座標轉換為 UE 區域座標 |
+| `RasterCoordinateToLocalUE()` | 將 TWD97 座標與高程轉換為 UE 區域座標 |
 | `GenerateWaterMesh()` | 建立指定 Raster 區域的水面 Mesh |
 | `GenerateFullWaterMesh()` | 將整張 Raster 分塊並建立完整水面 |
 | `ClearWaterMesh()` | 清除上一幀的水面 |
 | `LoadAndGenerateFrame()` | 載入指定影格並重新生成水面 |
 | `AdvanceToNextFrame()` | 切換至下一個動畫影格 |
+| `LoadPredictionFiles()` | 驗證並設定 frame CSV 清單與動態影格數 |
+| `StartFloodAnimation()` | 清除舊動畫 Timer，載入第 0 幀並播放 |
+| `StartPrediction()` | 保留的手動 HTTP `/predict` 呼叫 |
 
 ### 8.2 WaterMesh
 
@@ -611,10 +595,12 @@ GeoTIFFReaderActor
 
 目前主要分成以下分類：
 
-1. Flood Mesh
-2. GDAL
-3. GeoTIFF
-4. Flood Animation
+1. Terrain Mesh
+2. Flood Mesh
+3. CSV
+4. PINN API
+5. PINN Sync
+6. Flood Animation
 
 實際顯示內容可能因 Unreal Engine 版本、C++ UPROPERTY 設定及 Actor 狀態而略有不同。
 
@@ -653,377 +639,189 @@ UMaterialInterface* WaterMaterial;
 
 若尚未指定材質，程式不會自動套用專案自訂的 Water Material。
 
-### 9.2 GDAL
+### 9.2 CSV 與地形資料
 
 | 欄位 | 用途 |
 |---|---|
-| GeoTIFF Path | 目前讀取的水深 GeoTIFF 路徑 |
-| Raster Width | 水深 Raster 寬度 |
-| Raster Height | 水深 Raster 高度 |
-| Valid Pixel Count | 有效像素數量 |
-| Min Depth | 最小有效水深 |
-| Max Depth | 最大有效水深 |
-| Mean Depth | 平均有效水深 |
-| bRasterLoaded | Raster 是否成功載入 |
+| Terrain CSV Path | DEM CSV 路徑 |
+| Raster Width / Raster Height | 目前水深影格網格尺寸 |
+| Valid Pixel Count | 目前影格的有效格點數 |
+| Min Depth / Max Depth / Mean Depth | 目前影格水深統計，單位為公尺 |
+| bTerrainLoaded / bRasterLoaded | DEM / 水深影格是否成功載入 |
 
-#### GeoTIFF Path
-
-目前預設路徑：
+DEM 預設 CSV：
 
 ```text
-C:/Users/jeff2/Desktop/PINN/outputs/minxiong/prediction/depth_012.tif
+C:/Users/jeff2/processing/Minxiong_DEM_Clipped.csv
 ```
 
-動畫播放時，程式會依照影格編號自動更新此路徑。
+DEM 於 BeginPlay 載入一次；播放不同 frame 時沿用已載入的地形資料。
 
-例如：
-
-```text
-depth_000.tif
-depth_001.tif
-depth_002.tif
-...
-depth_020.tif
-```
-
-因此，播放動畫時應以 `Prediction Directory` 與 `Current Frame Index` 的實際執行流程為準，而不是將 `GeoTIFF Path` 視為固定讀取檔案。
-
-#### Raster Width / Raster Height
-
-目前水深 GeoTIFF 尺寸：
-
-```text
-Raster Width  = 741
-Raster Height = 480
-```
-
-#### Valid Pixel Count
-
-代表成功讀取且通過 NoData 與數值檢查的像素數量。
-
-#### Min Depth / Max Depth / Mean Depth
-
-分別代表目前影格的：
-
-- 最小有效水深。
-- 最大有效水深。
-- 平均有效水深。
-
-單位均為公尺。
-
-#### bRasterLoaded
-
-表示目前水深 Raster 是否成功載入。
-
-若為 False，代表目前影格沒有成功完成有效資料載入。
-
-### 9.3 GeoTIFF
-
-| 欄位 | 用途 |
-|---|---|
-| Terrain GeoTIFF Path | DEM 地形資料路徑 |
-| bTerrainLoaded | DEM 是否成功載入 |
-
-#### Terrain GeoTIFF Path
-
-目前預設路徑：
-
-```text
-C:/Users/jeff2/processing/Minxiong_DEM_20m.tif
-```
-
-此資料提供水面 Mesh 的地形高程基準。
-
-#### bTerrainLoaded
-
-表示 DEM 是否成功載入。
-
-DEM 在動畫開始時載入一次，後續切換水深影格時會重複使用已載入的 DEM 資料，不需要每一幀重新讀取 DEM。
-
-### 9.4 Flood Animation
+### 9.3 PINN API
 
 | 欄位 | 預設值 | 用途 |
 |---|---|---|
-| Prediction Directory | PINN prediction 資料夾 | 指定 21 個 GeoTIFF 的存放位置 |
-| Total Frame Count | 21 | 動畫總影格數 |
-| Frame Interval Seconds | 1.0 | 每幀切換間隔 |
-| Auto Play | True | 是否在遊戲開始時自動播放 |
+| Prediction API URL | `http://127.0.0.1:8765/predict` | UE 手動呼叫 PINN API 的端點 |
+| Rainfall Intensity | 40 mm/hr | 手動 API 模擬參數 |
+| Rainfall Duration Hours | 1 | 手動 API 模擬參數 |
+| Simulation Hours | 1 | 手動 API 模擬參數 |
+| Interval Minutes | 30 | 手動 API 輸出間隔 |
+| Prediction Status | Ready | 顯示 API 執行狀態 |
 
-#### Prediction Directory
+`StartPrediction()` 仍可由 Blueprint 呼叫，會以 HTTP POST 傳送 JSON 參數至 `/predict`。API 回傳完成結果後，UE 會使用回應中的 CSV 路徑載入影格。此手動 API 功能與 GUI 輸出資料夾自動監測是兩條獨立流程。
 
-目前設定：
+### 9.4 PINN Sync
 
-```text
-C:/Users/jeff2/Desktop/PINN/outputs/minxiong/prediction
-```
+| 欄位 | 預設值 | 用途 |
+|---|---|---|
+| User Predictions Root | `C:/Users/jeff2/Desktop/PINN/outputs/minxiong/user_predictions` | GUI prediction 資料夾的監測根目錄 |
+| Prediction Poll Interval Seconds | 2.0 | 自動檢查間隔 |
+| Enable Prediction Auto Sync | True | 啟用 / 停用 GUI 結果監測 |
+| Auto Play New Prediction | True | 新結果載入後自動播放 |
 
-資料夾應包含：
+UE 只監測 `prediction_*` 子資料夾及其中的 `frame_*.csv`。自動同步不會在 BeginPlay 呼叫 `/predict`，也不會修改 GUI 或 PINN 模型。
 
-```text
-prediction/
-├── depth_000.tif
-├── depth_001.tif
-├── depth_002.tif
-├── depth_003.tif
-├── depth_004.tif
-├── depth_005.tif
-├── depth_006.tif
-├── depth_007.tif
-├── depth_008.tif
-├── depth_009.tif
-├── depth_010.tif
-├── depth_011.tif
-├── depth_012.tif
-├── depth_013.tif
-├── depth_014.tif
-├── depth_015.tif
-├── depth_016.tif
-├── depth_017.tif
-├── depth_018.tif
-├── depth_019.tif
-└── depth_020.tif
-```
+### 9.5 Flood Animation
 
-#### Total Frame Count
+| 欄位 | 預設值 | 用途 |
+|---|---|---|
+| Prediction Directory | 執行時更新 | 目前已載入的模擬資料夾 |
+| Total Frame Count | 執行時動態更新 | 由連續的 frame CSV 數量決定 |
+| Frame Interval Seconds | 1.0 | 水面動畫每幀切換間隔 |
 
-目前設定：
-
-```text
-21
-```
-
-代表程式會依序讀取：
-
-```text
-depth_000.tif ~ depth_020.tif
-```
-
-影格索引從 0 開始，因此 21 個影格的最後一幀編號為 20。
-
-#### Frame Interval Seconds
-
-目前設定：
-
-```text
-1.0
-```
-
-代表每隔 1 秒切換到下一個影格。
-
-若設定為：
-
-```text
-0.5
-```
-
-則每 0.5 秒切換一次。
-
-若設定為：
-
-```text
-2.0
-```
-
-則每 2 秒切換一次。
-
-目前 21 幀採用 1 秒間隔，從第 0 幀開始立即顯示，之後切換 20 次，預計總播放時間約 20 秒。
-
-#### Auto Play
-
-目前設定：
-
-```text
-True
-```
-
-代表 BeginPlay 時自動開始播放。
-
-若設定為：
-
-```text
-False
-```
-
-則只載入第 0 幀，不自動啟動動畫 Timer。
-
-注意：目前已實作自動播放與播放結束停止，暫停、繼續及重新播放等互動控制尚未納入目前版本。
+影格從 `frame_000.csv` 開始，並依檔名連續排序；不固定假設影格數為 4 或 21。
 
 ---
 
 ## 10. PINN 淹水預測資料
 
-### 10.1 資料來源
+### 10.1 GUI 輸出位置與格式
 
-PINN 輸出資料夾：
-
-```text
-C:\Users\jeff2\Desktop\PINN\outputs\minxiong\prediction
-```
-
-目前使用：
+UE 自動同步監測以下目錄：
 
 ```text
-depth_000.tif ~ depth_020.tif
+C:\Users\jeff2\Desktop\PINN\outputs\minxiong\user_predictions
 ```
 
-共 21 個時間點。
-
-### 10.2 預測時間設定
-
-| 項目 | 數值 |
-|---|---|
-| 降雨強度 | 20 mm/hr |
-| 降雨持續時間 | 10800 秒 |
-| 總時間 | 3 小時 |
-| 影格數量 | 21 |
-| 時間間隔 | 900 秒 |
-| 時間間隔 | 15 分鐘 |
-
-時間點：
+每次 GUI 模擬會建立新的 `prediction_*` 資料夾，例如：
 
 ```text
-0
-900
-1800
-2700
-3600
-4500
-5400
-6300
-7200
-8100
-9000
-9900
-10800
-11700
-12600
-13500
-14400
-15300
-16200
-17100
-18000
+prediction_20261126_111224_a68cf7/
+├── frame_000.csv
+├── frame_001.csv
+├── frame_002.csv
+└── ...
 ```
 
-注意：以上是 PINN 模型的模擬時間；UE 動畫的 `Frame Interval Seconds` 是畫面播放間隔，兩者不是同一個時間尺度。
+影格數由實際連續 CSV 檔案數量決定，不固定為 4 幀或 21 幀。每個 frame CSV 使用目前水面載入流程所需的欄位：
 
-### 10.3 水深變化
+```text
+time_s,row,col,x_m,y_m,depth_m,u_m_s,v_m_s,speed_m_s
+```
 
-目前已驗證部分影格的水深統計：
+`depth_m` 是水深（公尺）；`x_m`、`y_m` 用於對應 DEM 網格。GUI 輸出資料夾無須提供 `prediction_summary.csv` 才能被監測。
 
-| 影格 | 最大水深（m） | 最大水深（cm） |
-|---|---:|---:|
-| 000 | 0 | 0 |
-| 001 | 0.005332 | 0.533 |
-| 005 | 0.026659 | 2.666 |
-| 010 | 0.053313 | 5.331 |
-| 012 | 0.063973 | 6.397 |
-| 020 | 0.063962 | 6.396 |
+### 10.2 UE 自動同步流程
 
-目前第 12 幀後的最大水深變化已相當小。
+1. BeginPlay 載入 DEM 並生成地形，不會自動呼叫 `/predict`，也不會自動讀取固定舊預測資料夾。
+2. DEM 載入成功後，UE 每 2 秒掃描 `User Predictions Root` 下的 `prediction_*` 資料夾。
+3. UE 依資料夾時間戳記優先、檔案系統修改時間輔助，選出最新且含 frame CSV 的結果。
+4. 檢查 frame 檔名、檔案大小和修改時間；簽章連續 3 次輪詢相同後才進行完整驗證。
+5. 驗證 CSV 欄位、檔案可讀性、frame 編號連續性、資料列及網格座標。
+6. 通過驗證後更新 `Prediction Directory` 和動態 `Total Frame Count`，再載入新水面；自動播放開啟時會從第 0 幀播放。
 
-因此，在 Unreal Viewport 中可能只會觀察到水面高度略微增加。
+檔案簽章連續穩定是保守的完成判斷，不是 PINN 完成的絕對保證。若輸出還在增加或修改，UE 會等待下一次檢查；驗證失敗時保留目前水面並重試。
 
-這不一定代表動畫沒有正常播放，也可能是 PINN 輸出的水深變化本身較小。
+### 10.3 UE 手動呼叫 PINN API
+
+API 基底網址：
+
+```text
+http://127.0.0.1:8765
+```
+
+UE 的 `StartPrediction()` 會以 HTTP POST 呼叫 `/predict`，傳送降雨強度、持續時間、模擬時間及輸出間隔等參數。API 成功回傳完成狀態與 CSV 檔案清單後，UE 會透過既有 `LoadPredictionFiles()` 和 `StartFloodAnimation()` 載入結果。此功能仍保留供 Blueprint 手動操作；GUI 資料夾自動同步則不依賴 UE 再送出一次預測請求。
+
+`/predict` 的 JSON request 欄位為 `rainfall_mm_hr`、`duration_hr`、`simulation_hours`、`interval_minutes` 和 `output_name`。UE 會檢查成功 response 的 `status`、`output_directory` 與 `files.csv`。測試 API 連線可在 PowerShell 執行：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8765/health
+```
+
+模型模擬時間（CSV `time_s`）與 UE 的 `Frame Interval Seconds` 是不同設定：前者是預測時間，後者是畫面播放速度。
 
 ---
 
 ## 11. 動態水面動畫執行流程
 
-目前動畫由 `BeginPlay()` 啟動。
+GUI 自動同步與水面動畫使用不同的 Timer；檔案掃描不依賴 Tick。
 
 ### 11.1 初始化階段
 
 執行順序：
 
 1. 呼叫 `Super::BeginPlay()`。
-2. 載入 DEM。
-3. 確認 DEM 成功載入。
-4. 設定目前影格為 0。
-5. 載入 `depth_000.tif`。
-6. 根據水深資料建立水面 Mesh。
-7. 若 Auto Play 為 True，啟動 Timer。
+2. 呼叫 `LoadTerrainCSV()` 載入 DEM。
+3. 確認 DEM 成功載入，並依設定呼叫 `GenerateFullTerrainMesh()`。
+4. 啟動 `PredictionPollingTimerHandle`；首次掃描延遲一個輪詢間隔（預設 2 秒）。
+5. 不會在 BeginPlay 呼叫 `StartPrediction()`，也不會自動載入舊 `PredictionDirectory`。
 
-### 11.2 影格切換階段
+### 11.2 新 GUI 結果同步
 
-每次 Timer 觸發：
+輪詢與驗證流程：
 
-1. 呼叫 `AdvanceToNextFrame()`。
-2. 計算下一個影格編號。
-3. 檢查是否已到達最後一幀。
-4. 呼叫 `LoadAndGenerateFrame()`。
-5. 呼叫 `ClearWaterMesh()` 清除舊水面。
-6. 組合新影格的 GeoTIFF 路徑。
-7. 呼叫 `LoadGeoTIFF()` 載入新水深。
-8. 呼叫 `GenerateFullWaterMesh()`。
-9. 依據新 Raster 重新建立水面。
-10. 等待下一次 Timer 觸發。
+1. ThreadPool 掃描最新 `prediction_*` 資料夾並建立 frame 檔案簽章。
+2. 等待同一資料夾的檔名、大小、修改時間與檔案數量連續 3 次一致。
+3. 在背景執行緒驗證所有 frame CSV；背景工作不操作 UObject 或 Mesh。
+4. 回到 Game Thread 後呼叫 `LoadPredictionFiles()` 更新目錄與影格數。
+5. 呼叫既有載入與動畫流程更新水面；新結果載入前不清除舊水面。
 
-### 11.3 動畫結束
+### 11.3 影格播放與結束
 
-當影格編號到達 20 後：
+載入新結果後，`StartFloodAnimation()` 先清除舊的 `AnimationTimerHandle`，載入第 0 幀，再依 `Frame Interval Seconds` 呼叫 `AdvanceToNextFrame()`。最後一幀完成後會清除動畫 Timer；影格總數由 CSV 檔案動態決定。
 
-```cpp
-GetWorldTimerManager().ClearTimer(AnimationTimerHandle);
-```
-
-停止 Timer，並輸出：
-
-```text
-[Flood Animation] Animation completed.
-```
-
-目前採用單次播放模式，不會自動循環。
-
-### 11.4 動畫流程圖
+### 11.4 同步流程圖
 
 ```text
 BeginPlay
     |
     v
-LoadTerrainGeoTIFF
+LoadTerrainCSV
     |
     v
-DEM Loaded?
+GenerateFullTerrainMesh
     |
-    +---- No ----> Stop
-    |
-    v
-Load Frame 000
+    +---- DEM error ----> Stop
     |
     v
-Generate Water Mesh
+Start prediction polling timer
     |
     v
-AutoPlay?
-    |
-    +---- No ----> Show Frame 000
+Find latest prediction_* folder
     |
     v
-Start Timer
+Frame signature stable for 3 polls?
+    |
+    +---- No ----> Wait and scan again
     |
     v
-AdvanceToNextFrame
+Validate CSV files in ThreadPool
     |
     v
-ClearWaterMesh
+Validation passed?
+    |
+    +---- No ----> Keep current water and retry
     |
     v
-Load Next GeoTIFF
+LoadPredictionFiles
     |
     v
-GenerateFullWaterMesh
+StartFloodAnimation (optional)
     |
     v
-Frame Index >= 20?
+AdvanceToNextFrame until last CSV
     |
-    +---- No ----> Wait for Timer
-    |
-    v
-Clear Timer
-    |
-    v
-Animation Completed
+    +---- Clear AnimationTimerHandle
 ```
 
 ---
@@ -1035,25 +833,27 @@ Animation Completed
 確認以下項目：
 
 - [ ] Unreal Engine 專案已成功開啟。
-- [ ] Level 已建立並儲存。
 - [ ] World Outliner 中存在 `GeoTIFFReaderActor`。
 - [ ] `Water Material` 已依需求指定。
-- [ ] `Terrain GeoTIFF Path` 指向正確 DEM。
-- [ ] `Prediction Directory` 指向正確 PINN 輸出資料夾。
-- [ ] `Total Frame Count` 設定為 21。
+- [ ] `Terrain CSV Path` 指向 DEM CSV。
+- [ ] `User Predictions Root` 指向 GUI 輸出根目錄。
+- [ ] `Enable Prediction Auto Sync` 為 True。
+- [ ] `Prediction Poll Interval Seconds` 設定為 2.0。
 - [ ] `Frame Interval Seconds` 設定為 1.0。
-- [ ] `Auto Play` 設定為 True。
-- [ ] 21 個 GeoTIFF 檔案均存在。
+- [ ] GUI 輸出資料夾可由 UE 執行環境讀取。
+- [ ] 若要從 UE 手動呼叫 `/predict`，PINN API 服務已啟動。
 
 ### 12.2 開始測試
 
-1. 開啟 `Minxiong_Map`。
-2. 選取 `GeoTIFFReaderActor`。
-3. 確認 Details 設定。
-4. 點選上方 Toolbar 的 Play。
-5. 觀察 Viewport 中的水面變化。
-6. 開啟 Output Log。
-7. 確認影格是否依序載入。
+1. 開啟包含 `GeoTIFFReaderActor` 的 Level。
+2. 確認 Actor 的 `User Predictions Root` 及同步設定。
+3. 點選 Toolbar 的 Play，確認地形正常顯示。
+4. 啟動 PINN GUI，修改模擬參數並執行一次模擬。
+5. 確認 GUI 在 `user_predictions` 下建立新的 `prediction_*` 資料夾及 frame CSV。
+6. 開啟 Output Log，確認 UE 偵測資料夾、等待檔案穩定、驗證並載入結果。
+7. 再執行一次不同參數的 GUI 模擬，確認新結果取代前一輪水面且動畫從第 0 幀播放。
+
+若測試 UE 手動 API 操作，需在 PIE 中呼叫 Blueprint 暴露的 `StartPrediction()`；此操作會送出 `/predict`，與 GUI 資料夾自動同步不同。
 
 ### 12.3 Output Log
 
@@ -1063,88 +863,68 @@ Animation Completed
 Window → Output Log
 ```
 
-目前程式會輸出類似以下訊息：
+自動同步時會輸出類似以下訊息：
 
 ```text
-========== Flood Animation Started ==========
-
-[Flood Animation] DEM loaded successfully.
-
-[Flood Animation] Loading frame 000
-
-[Flood Animation] Frame 000 completed.
-
-[Flood Animation] Timer started. Interval=1.00 seconds.
-
-[Flood Animation] Advancing to frame 001.
-
-[Flood Animation] Loading frame 001
-
-[Flood Animation] Frame 001 completed.
-
-[Flood Animation] Advancing to frame 002.
-
-[Flood Animation] Loading frame 002
-```
-
-最後應出現：
-
-```text
-[Flood Animation] Advancing to frame 020.
-
-[Flood Animation] Loading frame 020
-
-[Flood Animation] Animation completed.
+[PINN Sync] Monitoring started
+[PINN Sync] Scanning prediction directory
+[PINN Sync] New prediction detected
+[PINN Sync] Waiting for CSV completion
+[PINN Sync] Prediction files stable
+[PINN Sync] Validating CSV files
+[PINN Sync] CSV validation passed
+[PINN Sync] Loading new prediction
+[PINN Sync] Prediction loaded successfully
+[PINN Sync] Animation started
 ```
 
 ### 12.4 預期測試結果
 
 | 測試項目 | 預期結果 |
 |---|---|
-| DEM 載入 | 成功 |
-| 第 0 幀 | 不顯示水面 |
-| 第 1 幀 | 開始出現水面 |
-| 第 1～12 幀 | 水面逐漸增加 |
-| 第 13～20 幀 | 水深變化較小 |
-| 舊 Mesh 清除 | 切換影格時清除 |
-| 新 Mesh 生成 | 成功更新 |
-| 動畫播放 | 依 Timer 間隔切換 |
-| 最後一幀 | 播放結束並停止 Timer |
+| DEM 載入與地形 Mesh | 成功 |
+| 無新 prediction | 地形及目前水面維持正常 |
+| 新資料夾尚未穩定 | 等待，不載入 |
+| CSV 驗證失敗 | 保留目前水面並等待重試 |
+| 新 prediction 驗證成功 | 更新水面並依設定播放 |
+| Frame 數量 | 依輸出 CSV 動態判斷 |
+| 動畫最後一幀 | 停止動畫 Timer |
+| 同一 prediction 重複輪詢 | 不重複載入 |
 
 ---
 
 ## 13. 常見問題與除錯
 
-### 13.1 GeoTIFF 找不到
+### 13.1 GUI prediction 沒有被偵測
 
 檢查：
 
-1. `Prediction Directory` 是否正確。
-2. 檔案名稱是否為 `depth_000.tif` 等三位數格式。
-3. 檔案是否真的存在。
-4. 路徑是否使用正確的斜線。
+1. `Enable Prediction Auto Sync` 是否為 True。
+2. `User Predictions Root` 是否指向正確的 `user_predictions` 資料夾。
+3. 新資料夾名稱是否以 `prediction_` 開頭。
+4. 是否有 `frame_000.csv` 及連續編號的 `frame_*.csv`。
+5. frame CSV 是否仍在寫入；簽章需連續 3 次輪詢一致才會驗證。
 
 PowerShell 檢查：
 
 ```powershell
 Get-ChildItem `
-"C:\Users\jeff2\Desktop\PINN\outputs\minxiong\prediction\depth_*.tif"
+"C:\Users\jeff2\Desktop\PINN\outputs\minxiong\user_predictions" `
+-Directory -Filter "prediction_*"
 ```
 
-### 13.2 GDALOpen 失敗
-
-可能原因：
-
-- GDAL DLL 未正確載入。
-- GDAL 相依 DLL 不完整。
-- GeoTIFF 路徑錯誤。
-- GDAL 資料目錄設定不正確。
-
-應檢查 Output Log 中：
+若 Output Log 出現 CSV 驗證錯誤，確認欄位順序及格式為：
 
 ```text
-[GDAL DEBUG] File Exists
-[GDAL DEBUG] GDALOpen Result
+time_s,row,col,x_m,y_m,depth_m,u_m_s,v_m_s,speed_m_s
+```
+
+### 13.2 UE 手動呼叫 API 失敗
+
+UE 手動 `/predict` 功能需要 API 服務已啟動。確認本機服務可連線：
+
+```text
+http://127.0.0.1:8765/health
 ```
 
 ### 13.3 DEM 載入失敗
@@ -1152,16 +932,16 @@ Get-ChildItem `
 檢查：
 
 ```text
-Terrain GeoTIFF Path
+Terrain CSV Path
 ```
 
 確認檔案：
 
 ```text
-C:\Users\jeff2\processing\Minxiong_DEM_20m.tif
+C:\Users\jeff2\processing\Minxiong_DEM_Clipped.csv
 ```
 
-並確認 DEM 座標系統為 EPSG:3826。
+並確認 DEM CSV 格式及有效像素資料正確。
 
 ### 13.4 水面沒有出現
 
@@ -1180,9 +960,8 @@ C:\Users\jeff2\processing\Minxiong_DEM_20m.tif
 
 檢查：
 
-- GeoTIFF 的 GeoTransform。
-- DEM 的 GeoTransform。
-- EPSG 座標系統。
+- CSV 中的 `x_m`、`y_m` 欄位。
+- DEM 與水深 CSV 的網格原點及像素大小。
 - Raster 像素中心轉換。
 - DEM 雙線性內插。
 - 公尺轉換為 Unreal Engine 公分的計算。
@@ -1210,7 +989,7 @@ Water Surface Elevation
 
 ### 13.7 水面殘留
 
-檢查 `ClearWaterMesh()` 是否正常執行。
+影格 CSV 成功載入後，程式才會呼叫 `ClearWaterMesh()` 清除舊水面。若新 CSV 載入失敗，舊水面會保留。檢查：
 
 此函式負責：
 
@@ -1229,18 +1008,19 @@ Water Surface Elevation
 
 - [x] Unreal Engine 5.8.3 專案建立。
 - [x] Visual Studio 2022 C++ 開發環境。
-- [x] GDAL 第三方函式庫整合。
-- [x] GDAL DLL 載入。
-- [x] GeoTIFF 讀取。
+- [x] DEM CSV 讀取與地形 Mesh 生成。
+- [x] PINN frame CSV 讀取。
 - [x] Raster 尺寸與統計資料取得。
-- [x] DEM GeoTIFF 讀取。
 - [x] DEM 雙線性內插。
 - [x] Raster 像素座標轉換。
 - [x] 地形高程與水深整合。
 - [x] Procedural Mesh 水面生成。
 - [x] Water Mesh Chunk 分塊生成。
 - [x] 舊水面 Mesh 清除。
-- [x] 21 幀 GeoTIFF 讀取流程。
+- [x] PINN GUI 新 prediction 資料夾自動監測。
+- [x] CSV 穩定性與 frame 完整性驗證。
+- [x] UE 手動 `/predict` HTTP API 呼叫。
+- [x] 動態 frame 數量讀取。
 - [x] Timer 動畫切換。
 - [x] 動畫播放完成後停止。
 
@@ -1255,7 +1035,6 @@ Water Surface Elevation
 - [ ] 顯示即時最大水深與平均水深。
 - [ ] 大型 Mesh 更新效能優化。
 - [ ] 與其他 GIS 圖層整合。
-- [ ] 與 FastAPI 後端整合。
 - [ ] 最終場景與展示畫面整合。
 
 ---
@@ -1271,7 +1050,7 @@ Water Surface Elevation
 5. 增加模擬時間與水深資訊顯示。
 6. 優化大量 Procedural Mesh 的生成與更新效率。
 7. 整合道路、建築物、人口與避難所等 GIS 圖層。
-8. 整合 FastAPI 與 What-If 模擬資料。
+8. 擴充 What-If 模擬資料與 API 操作介面。
 9. 完成智慧城市數位孿生淹水模擬平台的展示與測試。
 
 ---
@@ -1284,10 +1063,11 @@ Water Surface Elevation
 | 專案檔案 | `MyProject.uproject` |
 | C++ Header | `Source\MyProject\GeoTIFFReaderActor.h` |
 | C++ CPP | `Source\MyProject\GeoTIFFReaderActor.cpp` |
-| GDAL 第三方函式庫 | `ThirdParty\GDAL\` |
-| DEM | `C:\Users\jeff2\processing\Minxiong_DEM_20m.tif` |
-| PINN 預測資料夾 | `C:\Users\jeff2\Desktop\PINN\outputs\minxiong\prediction\` |
-| 水深影格 | `depth_000.tif` ～ `depth_020.tif` |
+| DEM CSV | `C:\Users\jeff2\processing\Minxiong_DEM_Clipped.csv` |
+| PINN GUI 輸出根目錄 | `C:\Users\jeff2\Desktop\PINN\outputs\minxiong\user_predictions\` |
+| GUI prediction 資料夾 | `prediction_*` |
+| 水深影格 | `frame_000.csv` 起，數量依模擬結果而定 |
+| PINN API | `http://127.0.0.1:8765` |
 
 ---
 
@@ -1300,13 +1080,13 @@ Water Surface Elevation
 5. 不要將 PINN 的模擬時間與 UE 動畫播放時間混為一談。
 6. 不要將水深單位（公尺）與 UE 世界座標單位（公分）混淆。
 7. 不要直接使用不同 Raster 的相同像素索引來取得 DEM 高程。
-8. 每次更新水深影格時，必須清除舊 Mesh，避免不同影格重疊。
+8. 成功載入新影格後才清除舊 Mesh；CSV 載入失敗時保留目前水面。
 9. PINN 原始輸出資料應保留，不應直接為了視覺效果修改原始預測值。
-10. 若要在其他電腦執行，必須重新確認 GDAL、DEM、PINN 資料路徑及 DLL 相依性。
+10. 若要在其他電腦執行，必須重新確認 DEM、PINN 輸出目錄及 API 位址。
 11. 完成新功能後，應同步更新 README，確保文件與實際程式碼一致。
 
 ---
 
-**文件用途：** 記錄 Unreal Engine 專案環境、地理資料、GDAL 整合、C++ 水面生成、21 幀淹水動畫及後續開發流程。
+**文件用途：** 記錄 Unreal Engine 專案環境、DEM/CSV 淹水資料、PINN API、自動結果同步、C++ 水面生成及動畫流程。
 
-**目前版本：** UE 5.8.3 / GeoTIFF Reader / Procedural Water Mesh / 21-Frame Flood Animation
+**目前版本：** UE 5.8.3 / PINN API / GUI CSV Auto Sync / Procedural Water Mesh
