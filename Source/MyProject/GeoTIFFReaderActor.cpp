@@ -1,38 +1,122 @@
 #include "GeoTIFFReaderActor.h"
-#include "Misc/Paths.h"
 
-#include "gdal.h"
-#include "gdal_priv.h"
+#include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
+#include "HAL/FileManager.h"
+#include "Async/Async.h"
+
+#include "HttpModule.h"
+#include "Interfaces/IHttpRequest.h"
+#include "Interfaces/IHttpResponse.h"
+
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "Misc/DefaultValueHelper.h"
 
 #include <cmath>
-#include <limits>
+
+namespace
+{
+bool ParsePredictionTimestamp(
+    const FString& DirectoryName,
+    int64& OutTimestamp
+)
+{
+    const FString Prefix = TEXT("prediction_");
+    if (!DirectoryName.StartsWith(Prefix))
+    {
+        return false;
+    }
+
+    const FString TimestampText =
+        DirectoryName.Mid(Prefix.Len(), 15);
+
+    if (TimestampText.Len() != 15 ||
+        TimestampText[8] != TEXT('_'))
+    {
+        return false;
+    }
+
+    for (int32 Index = 0; Index < TimestampText.Len(); ++Index)
+    {
+        if (Index != 8 && !FChar::IsDigit(TimestampText[Index]))
+        {
+            return false;
+        }
+    }
+
+    const int32 Year = FCString::Atoi(*TimestampText.Mid(0, 4));
+    const int32 Month = FCString::Atoi(*TimestampText.Mid(4, 2));
+    const int32 Day = FCString::Atoi(*TimestampText.Mid(6, 2));
+    const int32 Hour = FCString::Atoi(*TimestampText.Mid(9, 2));
+    const int32 Minute = FCString::Atoi(*TimestampText.Mid(11, 2));
+    const int32 Second = FCString::Atoi(*TimestampText.Mid(13, 2));
+
+    if (Year < 1970 || Month < 1 || Month > 12 ||
+        Day < 1 || Day > 31 || Hour > 23 ||
+        Minute > 59 || Second > 59)
+    {
+        return false;
+    }
+
+    OutTimestamp = Year;
+    OutTimestamp = OutTimestamp * 100 + Month;
+    OutTimestamp = OutTimestamp * 100 + Day;
+    OutTimestamp = OutTimestamp * 100 + Hour;
+    OutTimestamp = OutTimestamp * 100 + Minute;
+    OutTimestamp = OutTimestamp * 100 + Second;
+    return true;
+}
+}
+
+// ======================================================
+// Constructor
+// ======================================================
+
 
 AGeoTIFFReaderActor::AGeoTIFFReaderActor()
 {
     PrimaryActorTick.bCanEverTick = false;
 
-    // 建立動態水面 Mesh 元件
+    // 建立地形 Mesh，作為 Actor 根元件
+    TerrainMesh = CreateDefaultSubobject<UProceduralMeshComponent>(
+        TEXT("TerrainMesh")
+    );
+
+    SetRootComponent(TerrainMesh);
+
+    TerrainMesh->SetCollisionEnabled(
+        ECollisionEnabled::NoCollision
+    );
+
+    // 建立水面 Mesh，附掛在地形根元件
     WaterMesh = CreateDefaultSubobject<UProceduralMeshComponent>(
         TEXT("WaterMesh")
     );
 
-    // 將 Mesh 設為 Actor 的 Root Component
-    SetRootComponent(WaterMesh);
+    WaterMesh->SetupAttachment(TerrainMesh);
 
-    // 暫時不啟用碰撞
     WaterMesh->SetCollisionEnabled(
         ECollisionEnabled::NoCollision
     );
 
+    TerrainMaterial = nullptr;
+    WaterMaterial = nullptr;
+
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[GeoTIFF TEST] Constructor called")
+        TEXT("[CSV] Terrain and Water Mesh components created.")
     );
-
-    WaterMaterial = nullptr;
 }
 
+
+
+// ======================================================
+// BeginPlay
+// ======================================================
 
 void AGeoTIFFReaderActor::BeginPlay()
 {
@@ -41,574 +125,294 @@ void AGeoTIFFReaderActor::BeginPlay()
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("========== Flood Animation Started ==========")
+        TEXT("========== CSV Flood Animation Started ==========")
     );
 
-    // 1. DEM 只載入一次
-    if (!LoadTerrainGeoTIFF())
+    // 1. 載入 DEM CSV
+    
+    // 1. 載入 DEM CSV
+    if (!LoadTerrainCSV())
     {
         UE_LOG(
             LogTemp,
             Error,
-            TEXT("[Flood Animation] Failed to load DEM.")
+            TEXT("[CSV] Failed to load DEM.")
         );
 
         return;
+    }
+
+    // 2. 生成地形 Mesh
+    if (bGenerateTerrain)
+    {
+        GenerateFullTerrainMesh();
     }
 
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[Flood Animation] DEM loaded successfully.")
+        TEXT("[Terrain] Terrain generation completed.")
     );
 
-    // 2. 檢查影格數量
-    if (TotalFrameCount <= 0)
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Flood Animation] Invalid TotalFrameCount.")
-        );
 
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[CSV] DEM loaded successfully.")
+    );
+
+    if (!bEnablePredictionAutoSync)
+    {
         return;
     }
 
-    // 3. 從第 0 幀開始
-    CurrentFrameIndex = 0;
+    bPredictionSyncShuttingDown = false;
+    const float PollInterval =
+        FMath::Max(0.1f, PredictionPollIntervalSeconds);
 
-    LoadAndGenerateFrame(CurrentFrameIndex);
+    GetWorldTimerManager().SetTimer(
+        PredictionPollingTimerHandle,
+        this,
+        &AGeoTIFFReaderActor::PollLatestPrediction,
+        PollInterval,
+        true,
+        PollInterval
+    );
 
-    // 4. 不自動播放時，只顯示第 0 幀
-    if (!bAutoPlay)
-    {
-        UE_LOG(
-            LogTemp,
-            Warning,
-            TEXT("[Flood Animation] AutoPlay disabled.")
-        );
-
-        return;
-    }
-
-    // 5. 檢查播放間隔
-    if (FrameIntervalSeconds <= 0.0f)
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Flood Animation] Invalid FrameIntervalSeconds.")
-        );
-
-        return;
-    }
-
-    // 6. 啟動動畫 Timer
-    if (TotalFrameCount > 1)
-    {
-        GetWorldTimerManager().SetTimer(
-            AnimationTimerHandle,
-            this,
-            &AGeoTIFFReaderActor::AdvanceToNextFrame,
-            FrameIntervalSeconds,
-            true
-        );
-
-        UE_LOG(
-            LogTemp,
-            Warning,
-            TEXT("[Flood Animation] Timer started. Interval=%.2f seconds."),
-            FrameIntervalSeconds
-        );
-    }
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN Sync] Monitoring started: %s (interval %.2f sec)"),
+        *UserPredictionsRoot,
+        PollInterval
+    );
 }
 
-// Actor 結束時清除動畫 Timer
+
+// ======================================================
+// EndPlay
+// ======================================================
+
 void AGeoTIFFReaderActor::EndPlay(
-    const EEndPlayReason::Type EndPlayReason)
+    const EEndPlayReason::Type EndPlayReason
+)
 {
-    // 停止動畫播放
-    GetWorldTimerManager().ClearTimer(AnimationTimerHandle);
+    bPredictionSyncShuttingDown = true;
+
+    GetWorldTimerManager().ClearTimer(
+        AnimationTimerHandle
+    );
+
+    GetWorldTimerManager().ClearTimer(
+        PredictionPollingTimerHandle
+    );
+
+    bPredictionScanInProgress = false;
+    bPredictionValidationInProgress = false;
 
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[Flood Animation] Timer cleared. Actor EndPlay.")
+        TEXT("[CSV] Animation and prediction polling timers cleared.")
     );
 
     Super::EndPlay(EndPlayReason);
 }
 
-void AGeoTIFFReaderActor::LoadGeoTIFF()
+
+// ======================================================
+// Load Terrain CSV
+// ======================================================
+
+bool AGeoTIFFReaderActor::LoadTerrainCSV()
 {
-    // 重設上一個影格的 Raster 狀態
-    bRasterLoaded = false;
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("========== Loading DEM CSV ==========")
+    );
 
-    RasterData.Reset();
+    bTerrainLoaded = false;
 
-    RasterWidth = 0;
-    RasterHeight = 0;
+    TerrainData.Empty();
+    TerrainValidMask.Empty();
 
-    ValidPixelCount = 0;
+    TerrainWidth = 741;
+    TerrainHeight = 480;
 
-    MinDepth = 0.0f;
-    MaxDepth = 0.0f;
-    MeanDepth = 0.0f;
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[DEM CSV] Path: %s"),
+        *TerrainCSVPath
+    );
 
-    UE_LOG(LogTemp, Warning,
-        TEXT("========== GDAL GeoTIFF Reader =========="));
-
-    // 1. 註冊 GDAL Drivers
-    GDALAllRegister();
-
-    // 2. 確認檔案存在
-    UE_LOG(LogTemp, Warning,
-        TEXT("[GDAL DEBUG] GeoTIFF Path: %s"), *GeoTIFFPath);
-
-    const bool bFileExists = FPaths::FileExists(GeoTIFFPath);
-
-    UE_LOG(LogTemp, Warning,
-        TEXT("[GDAL DEBUG] File Exists: %s"),
-        bFileExists ? TEXT("YES") : TEXT("NO"));
-
-    if (!bFileExists)
-    {
-        UE_LOG(LogTemp, Error,
-            TEXT("GeoTIFF file not found: %s"), *GeoTIFFPath);
-        return;
-    }
-
-    // 3. 開啟 GeoTIFF
-    const char* FilePathUTF8 = TCHAR_TO_UTF8(*GeoTIFFPath);
-
-    GDALDatasetH Dataset = GDALOpen(FilePathUTF8, GA_ReadOnly);
-
-    UE_LOG(LogTemp, Warning,
-        TEXT("[GDAL DEBUG] GDALOpen Result: %s"),
-        Dataset != nullptr ? TEXT("SUCCESS") : TEXT("FAILED"));
-
-    if (Dataset == nullptr)
-    {
-        UE_LOG(LogTemp, Error,
-            TEXT("GDALOpen failed: %s"), *GeoTIFFPath);
-        return;
-    }
-
-    // 4. 取得 Raster 尺寸
-    RasterWidth = GDALGetRasterXSize(Dataset);
-    RasterHeight = GDALGetRasterYSize(Dataset);
-
-    UE_LOG(LogTemp, Warning,
-        TEXT("Raster Size: %d x %d"),
-        RasterWidth, RasterHeight);
-
-    // 5. 取得地理座標資訊
-    
-
-        if (GDALGetGeoTransform(Dataset, GeoTransform) != CE_None)
+    if (!FPaths::FileExists(TerrainCSVPath))
     {
         UE_LOG(
             LogTemp,
             Error,
-            TEXT("[GDAL] GetGeoTransform failed.")
+            TEXT("[DEM CSV] File not found.")
         );
 
-        GDALClose(Dataset);
-        return;
+        return false;
     }
 
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[GDAL] Origin X: %.3f"),
-        GeoTransform[0]
+    // 讀取 CSV 文字
+    FString FileContent;
+
+    if (!FFileHelper::LoadFileToString(
+        FileContent,
+        *TerrainCSVPath
+    ))
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[DEM CSV] Failed to read file.")
+        );
+
+        return false;
+    }
+
+    // 將 CSV 分割成資料列
+    TArray<FString> Lines;
+
+    FileContent.ParseIntoArrayLines(
+        Lines,
+        true
     );
 
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[GDAL] Origin Y: %.3f"),
-        GeoTransform[3]
+    if (Lines.Num() <= 1)
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[DEM CSV] CSV is empty.")
+        );
+
+        return false;
+    }
+
+    const int32 TotalPixels =
+        TerrainWidth * TerrainHeight;
+
+    TerrainData.Init(
+        0.0f,
+        TotalPixels
     );
 
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[GDAL] Pixel Width: %.3f"),
-        GeoTransform[1]
+    TerrainValidMask.Init(
+        0,
+        TotalPixels
     );
 
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[GDAL] Pixel Height: %.3f"),
-        GeoTransform[5]
-    );
-
-    // 6. 取得投影資訊
-    const char* Projection = GDALGetProjectionRef(Dataset);
-
-    if (Projection != nullptr)
-    {
-        FString ProjectionString = UTF8_TO_TCHAR(Projection);
-
-        UE_LOG(LogTemp, Warning,
-            TEXT("Projection: %s"),
-            *ProjectionString.Left(500));
-    }
-
-    // 7. 取得第一個 Raster Band
-    GDALRasterBandH Band = GDALGetRasterBand(Dataset, 1);
-
-    if (Band == nullptr)
-    {
-        UE_LOG(LogTemp, Error,
-            TEXT("Cannot access raster band 1."));
-
-        GDALClose(Dataset);
-        return;
-    }
-
-    // 8. 取得 NoData 值
-    int bHasNoData = FALSE;
-
-    const double NoDataValue =
-        GDALGetRasterNoDataValue(Band, &bHasNoData);
-
-    if (bHasNoData)
-    {
-        UE_LOG(LogTemp, Warning,
-            TEXT("NoData Value: %.8f"), NoDataValue);
-    }
-
-    // 9. 檢查 Raster 尺寸
-    const int64 PixelCount =
-        static_cast<int64>(RasterWidth) * RasterHeight;
-
-    if (RasterWidth <= 0 ||
-        RasterHeight <= 0 ||
-        PixelCount > MAX_int32)
-    {
-        UE_LOG(LogTemp, Error,
-            TEXT("Invalid raster dimensions."));
-
-        GDALClose(Dataset);
-        return;
-    }
-
-    // 10. 讀取 Raster 像素
-    RasterData.SetNumUninitialized(static_cast<int32>(PixelCount));
-
-    const CPLErr ReadResult = GDALRasterIO(
-        Band,
-        GF_Read,
-        0, 0,
-        RasterWidth,
-        RasterHeight,
-        RasterData.GetData(),
-        RasterWidth,
-        RasterHeight,
-        GDT_Float32,
-        0, 0
-    );
-
-    if (ReadResult != CE_None)
-    {
-        UE_LOG(LogTemp, Error,
-            TEXT("GDALRasterIO failed."));
-
-        GDALClose(Dataset);
-        return;
-    }
-
-    // 11. 計算有效像素統計
     double Sum = 0.0;
 
-    float LocalMin = std::numeric_limits<float>::max();
-    float LocalMax = std::numeric_limits<float>::lowest();
+    float MinElevation =
+        TNumericLimits<float>::Max();
 
-    ValidPixelCount = 0;
+    float MaxElevation =
+        TNumericLimits<float>::Lowest();
 
-    // 逐一檢查 Raster 中的所有像素
-    for (int32 Index = 0; Index < RasterData.Num(); ++Index)
-    {
-        const float Value = RasterData[Index];
-
-        // 排除無效數值及負水深
-        if (!std::isfinite(Value) || Value < 0.0f)
-        {
-            continue;
-        }
-
-        // 排除 NoData
-        if (bHasNoData)
-        {
-            if (std::isnan(NoDataValue) && std::isnan(Value))
-            {
-                continue;
-            }
-
-            if (Value == NoDataValue)
-            {
-                continue;
-            }
-        }
-
-        // 更新統計資料
-        LocalMin = FMath::Min(LocalMin, Value);
-        LocalMax = FMath::Max(LocalMax, Value);
-
-        Sum += static_cast<double>(Value);
-        ValidPixelCount++;
-    }
-
-    // 12. 輸出統計結果
-    if (ValidPixelCount > 0)
-    {
-        bRasterLoaded = true;
-
-        FVector TestPosition;
-
-    if (RasterPixelToLocalUE(0, 0, TestPosition))
-    {
-        UE_LOG(LogTemp, Warning,
-        TEXT("[Coordinate] Top-left pixel: %s"),
-        *TestPosition.ToString());
-    }
-
-    if (RasterPixelToLocalUE(740, 479, TestPosition))
-    {
-        UE_LOG(LogTemp, Warning,
-        TEXT("[Coordinate] Bottom-right pixel: %s"),
-        *TestPosition.ToString());
-    }
-
-    if (RasterPixelToLocalUE(370, 239, TestPosition))
-    {
-        UE_LOG(LogTemp, Warning,
-        TEXT("[Coordinate] Center pixel: %s"),
-        *TestPosition.ToString());
-    }
-
-        UE_LOG(LogTemp, Warning,
-        TEXT("[GDAL] Raster data saved in Actor."));
-
-        UE_LOG(LogTemp, Warning,
-        TEXT("[GDAL] Raster elements: %d"),
-        RasterData.Num());
-        
-        MinDepth = LocalMin;
-        MaxDepth = LocalMax;
-
-        MeanDepth =
-            static_cast<float>(Sum / ValidPixelCount);
-
-        UE_LOG(LogTemp, Warning,
-            TEXT("Valid Pixels: %d / %lld"),
-            ValidPixelCount, PixelCount);
-
-        UE_LOG(LogTemp, Warning,
-            TEXT("Minimum Depth: %.6f m"), MinDepth);
-
-        UE_LOG(LogTemp, Warning,
-            TEXT("Maximum Depth: %.6f m"), MaxDepth);
-
-        UE_LOG(LogTemp, Warning,
-            TEXT("Mean Depth: %.6f m"), MeanDepth);
-
-        UE_LOG(LogTemp, Warning,
-            TEXT("Maximum Depth: %.2f cm"),
-            MaxDepth * 100.0f);
-    }
-    else
-    {
-        UE_LOG(LogTemp, Error,
-            TEXT("No valid raster pixels found."));
-    }
-
-    // 13. 關閉 Dataset
-    GDALClose(Dataset);
-
-    UE_LOG(LogTemp, Warning,
-        TEXT("========== GDAL Read Completed =========="));
-}
-
-
-bool AGeoTIFFReaderActor::LoadTerrainGeoTIFF()
-{
-    UE_LOG(LogTemp, Warning, TEXT("========== Loading DEM =========="));
-
-    bTerrainLoaded = false;
-    TerrainData.Empty();
-
-    GDALAllRegister();
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[DEM] Path: %s"),
-        *TerrainGeoTIFFPath
-    );
-
-    if (!FPaths::FileExists(TerrainGeoTIFFPath))
-    {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] File not found."));
-        return false;
-    }
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[GeoTIFF TEST] Current Path: %s"),
-        *GeoTIFFPath
-    );
-
-    GDALDataset* Dataset = static_cast<GDALDataset*>(
-        GDALOpen(
-            TCHAR_TO_UTF8(*TerrainGeoTIFFPath),
-            GA_ReadOnly
-        )
-    );
-
-    if (Dataset == nullptr)
-    {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] GDALOpen failed."));
-        return false;
-    }
-
-    // 取得 Raster 尺寸
-    TerrainWidth = Dataset->GetRasterXSize();
-    TerrainHeight = Dataset->GetRasterYSize();
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[DEM] Size: %d x %d"),
-        TerrainWidth,
-        TerrainHeight
-    );
-
-    // 取得 GeoTransform
-    if (Dataset->GetGeoTransform(TerrainGeoTransform) != CE_None)
-    {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] GetGeoTransform failed."));
-        GDALClose(Dataset);
-        return false;
-    }
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[DEM] Origin: X=%.3f Y=%.3f"),
-        TerrainGeoTransform[0],
-        TerrainGeoTransform[3]
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[DEM] Pixel Size: X=%.3f Y=%.3f"),
-        TerrainGeoTransform[1],
-        TerrainGeoTransform[5]
-    );
-
-    // 取得 Band 1
-    GDALRasterBand* Band = Dataset->GetRasterBand(1);
-
-    if (Band == nullptr)
-    {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] Raster band not found."));
-        GDALClose(Dataset);
-        return false;
-    }
-
-    // 取得 NoData
-    int bHasNoData = FALSE;
-
-    TerrainNoDataValue = Band->GetNoDataValue(&bHasNoData);
-    bTerrainHasNoData = (bHasNoData != FALSE);
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[DEM] Has NoData: %s, Value: %.6f"),
-        bTerrainHasNoData ? TEXT("YES") : TEXT("NO"),
-        TerrainNoDataValue
-    );
-
-    // 配置記憶體
-    const int64 TotalPixels =
-        static_cast<int64>(TerrainWidth) * TerrainHeight;
-
-    if (TotalPixels <= 0 ||
-        TotalPixels > MAX_int32)
-    {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] Invalid raster size."));
-        GDALClose(Dataset);
-        return false;
-    }
-
-    TerrainData.SetNumUninitialized(
-        static_cast<int32>(TotalPixels)
-    );
-
-    // 讀取完整 DEM
-    const CPLErr ReadResult = Band->RasterIO(
-        GF_Read,
-        0,
-        0,
-        TerrainWidth,
-        TerrainHeight,
-        TerrainData.GetData(),
-        TerrainWidth,
-        TerrainHeight,
-        GDT_Float32,
-        0,
-        0
-    );
-
-    GDALClose(Dataset);
-
-    if (ReadResult != CE_None)
-    {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] RasterIO failed."));
-        TerrainData.Empty();
-        return false;
-    }
-
-    // 計算 DEM 統計資料
-    double Sum = 0.0;
-    float MinElevation = TNumericLimits<float>::Max();
-    float MaxElevation = TNumericLimits<float>::Lowest();
     int32 ValidCount = 0;
 
-    for (const float Value : TerrainData)
+    // 跳過第一列標題
+    for (int32 LineIndex = 1;
+         LineIndex < Lines.Num();
+         ++LineIndex)
     {
-        if (!std::isfinite(Value))
+        TArray<FString> Fields;
+
+        Lines[LineIndex].ParseIntoArray(
+            Fields,
+            TEXT(","),
+            false
+        );
+
+        if (Fields.Num() < 6)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[DEM CSV] Invalid row: %d"),
+                LineIndex
+            );
+
+            TerrainData.Empty();
+            TerrainValidMask.Empty();
+
+            return false;
+        }
+
+        const int32 Row =
+            FCString::Atoi(*Fields[0]);
+
+        const int32 Col =
+            FCString::Atoi(*Fields[1]);
+
+        const float Elevation =
+            FCString::Atof(*Fields[4]);
+
+        const int32 Valid =
+            FCString::Atoi(*Fields[5]);
+
+        if (Row < 0 || Row >= TerrainHeight ||
+            Col < 0 || Col >= TerrainWidth)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[DEM CSV] Invalid grid index. Row=%d Col=%d"),
+                Row,
+                Col
+            );
+
+            TerrainData.Empty();
+            TerrainValidMask.Empty();
+
+            return false;
+        }
+
+        if (Valid != 1 || !std::isfinite(Elevation))
         {
             continue;
         }
 
-        if (bTerrainHasNoData &&
-            (
-                (std::isnan(TerrainNoDataValue) && std::isnan(Value)) ||
-                Value == TerrainNoDataValue
-            ))
-        {
-            continue;
-        }
+        const int32 Index =
+            Row * TerrainWidth + Col;
 
-        MinElevation = FMath::Min(MinElevation, Value);
-        MaxElevation = FMath::Max(MaxElevation, Value);
+        TerrainData[Index] = Elevation;
+        TerrainValidMask[Index] = 1;
 
-        Sum += Value;
+        MinElevation = FMath::Min(
+            MinElevation,
+            Elevation
+        );
+
+        MaxElevation = FMath::Max(
+            MaxElevation,
+            Elevation
+        );
+
+        Sum += Elevation;
+
         ++ValidCount;
     }
 
-    if (ValidCount == 0)
+    if (ValidCount != 212239)
     {
-        UE_LOG(LogTemp, Error, TEXT("[DEM] No valid elevation data."));
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[DEM CSV] Unexpected valid pixel count: %d / %d"),
+            ValidCount,
+            TotalPixels
+        );
+
         TerrainData.Empty();
+        TerrainValidMask.Empty();
+
         return false;
     }
 
@@ -617,31 +421,374 @@ bool AGeoTIFFReaderActor::LoadTerrainGeoTIFF()
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[DEM] Valid Pixels: %d / %lld"),
-        ValidCount,
-        TotalPixels
+        TEXT("[DEM CSV] Size: %d x %d"),
+        TerrainWidth,
+        TerrainHeight
     );
 
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[DEM] Min: %.3f m, Max: %.3f m, Mean: %.3f m"),
-        MinElevation,
-        MaxElevation,
+        TEXT("[DEM CSV] Valid Pixels: %d"),
+        ValidCount
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[DEM CSV] Min: %.3f m"),
+        MinElevation
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[DEM CSV] Max: %.3f m"),
+        MaxElevation
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[DEM CSV] Mean: %.3f m"),
         Sum / ValidCount
     );
 
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[DEM] Data loaded successfully.")
+        TEXT("========== DEM CSV Loaded ==========")
     );
-
-    UE_LOG(LogTemp, Warning, TEXT("========== DEM Loaded =========="));
 
     return true;
 }
 
+
+// ======================================================
+// Load Water CSV
+// ======================================================
+
+bool AGeoTIFFReaderActor::LoadWaterCSV(
+    const FString& FilePath
+)
+{
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("========== Loading PINN CSV ==========")
+    );
+
+    bRasterLoaded = false;
+
+    RasterData.Empty();
+    RasterValidMask.Empty();
+
+    RasterWidth = 741;
+    RasterHeight = 480;
+
+    ValidPixelCount = 0;
+
+    MinDepth = TNumericLimits<float>::Max();
+    MaxDepth = TNumericLimits<float>::Lowest();
+
+    MeanDepth = 0.0f;
+
+    CurrentFrameTimeSeconds = 0.0f;
+
+    if (!FPaths::FileExists(FilePath))
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN CSV] File not found: %s"),
+            *FilePath
+        );
+
+        return false;
+    }
+
+    FString FileContent;
+
+    if (!FFileHelper::LoadFileToString(
+        FileContent,
+        *FilePath
+    ))
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN CSV] Failed to read file.")
+        );
+
+        return false;
+    }
+
+    TArray<FString> Lines;
+
+    FileContent.ParseIntoArrayLines(
+        Lines,
+        true
+    );
+
+    if (Lines.Num() <= 1)
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN CSV] CSV is empty.")
+        );
+
+        return false;
+    }
+
+    const int32 TotalPixels =
+        RasterWidth * RasterHeight;
+
+    RasterData.Init(
+        0.0f,
+        TotalPixels
+    );
+
+    RasterValidMask.Init(
+        0,
+        TotalPixels
+    );
+
+    double Sum = 0.0;
+
+    int32 ValidCount = 0;
+
+    // CSV 欄位：
+    // 0 time_s
+    // 1 row
+    // 2 col
+    // 3 x_m
+    // 4 y_m
+    // 5 depth_m
+    // 6 u_m_s
+    // 7 v_m_s
+    // 8 speed_m_s
+
+    for (int32 LineIndex = 1;
+         LineIndex < Lines.Num();
+         ++LineIndex)
+    {
+        TArray<FString> Fields;
+
+        Lines[LineIndex].ParseIntoArray(
+            Fields,
+            TEXT(","),
+            false
+        );
+
+        if (Fields.Num() < 9)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[PINN CSV] Invalid row: %d"),
+                LineIndex
+            );
+
+            RasterData.Empty();
+            RasterValidMask.Empty();
+
+            return false;
+        }
+
+        const float TimeSeconds =
+            FCString::Atof(*Fields[0]);
+
+        const int32 Row =
+            FCString::Atoi(*Fields[1]);
+
+        const int32 Col =
+            FCString::Atoi(*Fields[2]);
+
+        const double WorldX =
+            FCString::Atod(*Fields[3]);
+
+        const double WorldY =
+            FCString::Atod(*Fields[4]);
+
+        const float Depth =
+            FCString::Atof(*Fields[5]);
+
+        if (Row < 0 || Row >= RasterHeight ||
+            Col < 0 || Col >= RasterWidth)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[PINN CSV] Invalid grid index. Row=%d Col=%d"),
+                Row,
+                Col
+            );
+
+            RasterData.Empty();
+            RasterValidMask.Empty();
+
+            return false;
+        }
+
+        if (!std::isfinite(Depth) ||
+            !std::isfinite(WorldX) ||
+            !std::isfinite(WorldY) ||
+            Depth < 0.0f)
+        {
+            continue;
+        }
+
+        // 檢查 CSV 座標是否與網格索引吻合
+        const double ExpectedX =
+            WaterOriginX + (Col + 0.5) * WaterPixelSizeX;
+
+        const double ExpectedY =
+            WaterOriginY + (Row + 0.5) * WaterPixelSizeY;
+
+        if (FMath::Abs(WorldX - ExpectedX) > 0.01 ||
+            FMath::Abs(WorldY - ExpectedY) > 0.01)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[PINN CSV] Coordinate mismatch at Row=%d Col=%d"),
+                Row,
+                Col
+            );
+
+            RasterData.Empty();
+            RasterValidMask.Empty();
+
+            return false;
+        }
+
+        const int32 Index =
+            Row * RasterWidth + Col;
+
+        if (RasterValidMask[Index] == 1)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[PINN CSV] Duplicate grid cell. Row=%d Col=%d"),
+                Row,
+                Col
+            );
+
+            RasterData.Empty();
+            RasterValidMask.Empty();
+
+            return false;
+        }
+
+        RasterData[Index] = Depth;
+        RasterValidMask[Index] = 1;
+
+        if (ValidCount == 0)
+        {
+            CurrentFrameTimeSeconds = TimeSeconds;
+        }
+
+        MinDepth = FMath::Min(
+            MinDepth,
+            Depth
+        );
+
+        MaxDepth = FMath::Max(
+            MaxDepth,
+            Depth
+        );
+
+        Sum += Depth;
+
+        ++ValidCount;
+    }
+
+    if (ValidCount == 0)
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN CSV] No valid pixels found.")
+        );
+
+        RasterData.Empty();
+        RasterValidMask.Empty();
+
+        return false;
+    }
+
+    ValidPixelCount = ValidCount;
+
+    MeanDepth =
+        static_cast<float>(Sum / ValidCount);
+
+    bRasterLoaded = true;
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] File: %s"),
+        *FilePath
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] Raster Size: %d x %d"),
+        RasterWidth,
+        RasterHeight
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] Valid Pixels: %d"),
+        ValidPixelCount
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] Time: %.2f seconds"),
+        CurrentFrameTimeSeconds
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] Min Depth: %.6f m"),
+        MinDepth
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] Max Depth: %.6f m"),
+        MaxDepth
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN CSV] Mean Depth: %.6f m"),
+        MeanDepth
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("========== PINN CSV Loaded ==========")
+    );
+
+    return true;
+}
+
+
+// ======================================================
+// Sample Terrain Bilinear
+// ======================================================
 
 bool AGeoTIFFReaderActor::SampleTerrainBilinear(
     double WorldX,
@@ -649,28 +796,31 @@ bool AGeoTIFFReaderActor::SampleTerrainBilinear(
     float& OutElevation
 ) const
 {
-    if (!bTerrainLoaded || TerrainData.IsEmpty())
+    if (!bTerrainLoaded ||
+        TerrainData.IsEmpty() ||
+        TerrainValidMask.IsEmpty())
     {
         return false;
     }
 
-    // 將地理座標轉換成 DEM 像素中心索引
+    // 地理座標轉 DEM 像素中心索引
     const double PixelX =
-        (WorldX - TerrainGeoTransform[0]) /
-        TerrainGeoTransform[1] - 0.5;
+        (WorldX - TerrainOriginX) /
+        TerrainPixelSizeX - 0.5;
 
     const double PixelY =
-        (WorldY - TerrainGeoTransform[3]) /
-        TerrainGeoTransform[5] - 0.5;
+        (WorldY - TerrainOriginY) /
+        TerrainPixelSizeY - 0.5;
 
-    // 找出周圍四個像素
-    const int32 X0 = static_cast<int32>(std::floor(PixelX));
-    const int32 Y0 = static_cast<int32>(std::floor(PixelY));
+    const int32 X0 =
+        static_cast<int32>(std::floor(PixelX));
+
+    const int32 Y0 =
+        static_cast<int32>(std::floor(PixelY));
 
     const int32 X1 = X0 + 1;
     const int32 Y1 = Y0 + 1;
 
-    // 邊界檢查
     if (X0 < 0 || Y0 < 0 ||
         X1 >= TerrainWidth ||
         Y1 >= TerrainHeight)
@@ -678,45 +828,35 @@ bool AGeoTIFFReaderActor::SampleTerrainBilinear(
         return false;
     }
 
-    // 取得內插權重
     const double FX = PixelX - X0;
     const double FY = PixelY - Y0;
 
-    auto GetElevation = [this](int32 X, int32 Y, float& Value) -> bool
+    auto GetElevation =
+        [this](int32 X, int32 Y, float& Value) -> bool
     {
-        const int32 Index = Y * TerrainWidth + X;
+        const int32 Index =
+            Y * TerrainWidth + X;
 
-        if (!TerrainData.IsValidIndex(Index))
+        if (!TerrainData.IsValidIndex(Index) ||
+            !TerrainValidMask.IsValidIndex(Index))
+        {
+            return false;
+        }
+
+        if (TerrainValidMask[Index] != 1)
         {
             return false;
         }
 
         Value = TerrainData[Index];
 
-        if (!std::isfinite(Value))
-        {
-            return false;
-        }
-
-        if (bTerrainHasNoData)
-        {
-            if (std::isnan(TerrainNoDataValue))
-            {
-                if (std::isnan(Value))
-                {
-                    return false;
-                }
-            }
-            else if (Value == TerrainNoDataValue)
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return std::isfinite(Value);
     };
 
-    float Z00, Z10, Z01, Z11;
+    float Z00 = 0.0f;
+    float Z10 = 0.0f;
+    float Z01 = 0.0f;
+    float Z11 = 0.0f;
 
     if (!GetElevation(X0, Y0, Z00) ||
         !GetElevation(X1, Y0, Z10) ||
@@ -738,12 +878,51 @@ bool AGeoTIFFReaderActor::SampleTerrainBilinear(
     return true;
 }
 
-// 清除上一個時間點的所有水面 Mesh
+
+// ======================================================
+// Raster Pixel To Local UE
+// ======================================================
+
+
+bool AGeoTIFFReaderActor::RasterCoordinateToLocalUE(
+    double WorldX,
+    double WorldY,
+    double Elevation,
+    FVector& OutPosition
+) const
+{
+    const double LocalX =
+        (WorldX - CoordinateOriginX) * 100.0;
+
+    const double LocalY =
+        (WorldY - CoordinateOriginY) * 100.0;
+
+    const double LocalZ =
+        Elevation * TerrainVerticalScale;
+
+    OutPosition = FVector(
+        LocalX,
+        LocalY,
+        LocalZ
+    );
+
+    return true;
+}
+
+
+
+// ======================================================
+// Clear Water Mesh
+// ======================================================
+
 void AGeoTIFFReaderActor::ClearWaterMesh()
 {
-    for (int32 i = 0; i < WaterMeshChunks.Num(); ++i)
+    for (int32 Index = 0;
+         Index < WaterMeshChunks.Num();
+         ++Index)
     {
-        UProceduralMeshComponent* Mesh = WaterMeshChunks[i].Get();
+        UProceduralMeshComponent* Mesh =
+            WaterMeshChunks[Index].Get();
 
         if (!IsValid(Mesh))
         {
@@ -752,8 +931,6 @@ void AGeoTIFFReaderActor::ClearWaterMesh()
 
         Mesh->ClearAllMeshSections();
 
-        // 第一個區塊使用固定的 WaterMesh，不銷毀
-        // 其餘區塊是動態建立的，可以直接銷毀
         if (Mesh != WaterMesh)
         {
             Mesh->DestroyComponent();
@@ -762,7 +939,6 @@ void AGeoTIFFReaderActor::ClearWaterMesh()
 
     WaterMeshChunks.Reset();
 
-    // 確保固定的 WaterMesh 也被清空
     if (IsValid(WaterMesh))
     {
         WaterMesh->ClearAllMeshSections();
@@ -771,37 +947,93 @@ void AGeoTIFFReaderActor::ClearWaterMesh()
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[Flood Animation] Previous water mesh cleared.")
+        TEXT("[Mesh] Previous water mesh cleared.")
     );
 }
 
-// 根據目前 Raster 生成完整水面
-void AGeoTIFFReaderActor::GenerateFullWaterMesh()
+
+
+
+void AGeoTIFFReaderActor::ClearTerrainMesh()
 {
-    if (!bRasterLoaded || !bTerrainLoaded || !IsValid(WaterMesh))
+    for (int32 Index = 0;
+         Index < TerrainMeshChunks.Num();
+         ++Index)
+    {
+        UProceduralMeshComponent* Mesh =
+            TerrainMeshChunks[Index].Get();
+
+        if (!IsValid(Mesh))
+        {
+            continue;
+        }
+
+        Mesh->ClearAllMeshSections();
+
+        if (Mesh != TerrainMesh)
+        {
+            Mesh->DestroyComponent();
+        }
+    }
+
+    TerrainMeshChunks.Reset();
+
+    if (IsValid(TerrainMesh))
+    {
+        TerrainMesh->ClearAllMeshSections();
+    }
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[Terrain] Previous terrain mesh cleared.")
+    );
+}
+
+
+
+
+void AGeoTIFFReaderActor::GenerateFullTerrainMesh()
+{
+    if (!bTerrainLoaded || !IsValid(TerrainMesh))
     {
         UE_LOG(
             LogTemp,
             Error,
-            TEXT("[Flood Animation] Cannot generate mesh: Raster or DEM not loaded.")
+            TEXT("[Terrain] DEM is not loaded.")
         );
+
         return;
     }
 
-    const int32 ChunkSize = 100;
+    ClearTerrainMesh();
+
+    const int32 ChunkSize =
+        FMath::Max(2, TerrainChunkSize);
+
     int32 GeneratedChunkCount = 0;
 
-    for (int32 Row = 0; Row < RasterHeight; Row += ChunkSize)
+    for (int32 Row = 0;
+         Row < TerrainHeight - 1;
+         Row += ChunkSize)
     {
-        for (int32 Col = 0; Col < RasterWidth; Col += ChunkSize)
+        for (int32 Col = 0;
+             Col < TerrainWidth - 1;
+             Col += ChunkSize)
         {
             const int32 RegionWidth =
-                FMath::Min(ChunkSize, RasterWidth - Col);
+                FMath::Min(
+                    ChunkSize + 1,
+                    TerrainWidth - Col
+                );
 
             const int32 RegionHeight =
-                FMath::Min(ChunkSize, RasterHeight - Row);
+                FMath::Min(
+                    ChunkSize + 1,
+                    TerrainHeight - Row
+                );
 
-            GenerateWaterMesh(
+            GenerateTerrainMesh(
                 Col,
                 Row,
                 RegionWidth,
@@ -815,277 +1047,141 @@ void AGeoTIFFReaderActor::GenerateFullWaterMesh()
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[Flood Animation] Full water mesh generated. Chunks=%d"),
+        TEXT("[Terrain] Generated %d chunks."),
         GeneratedChunkCount
     );
 }
 
-// 載入指定時間點的 GeoTIFF，並重新生成水面
-void AGeoTIFFReaderActor::LoadAndGenerateFrame(int32 FrameIndex)
-{
-    if (FrameIndex < 0 || FrameIndex >= TotalFrameCount)
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Flood Animation] Invalid frame index: %d"),
-            FrameIndex
-        );
-        return;
-    }
 
-    if (!bTerrainLoaded)
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Flood Animation] DEM is not loaded.")
-        );
-        return;
-    }
 
-    // 清除上一個時間點的水面
-    ClearWaterMesh();
 
-    // 組合目前影格的 GeoTIFF 路徑
-    GeoTIFFPath = FPaths::Combine(
-        PredictionDirectory,
-        FString::Printf(TEXT("depth_%03d.tif"), FrameIndex)
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Flood Animation] Loading frame %03d: %s"),
-        FrameIndex,
-        *GeoTIFFPath
-    );
-
-    // 載入目前影格
-    LoadGeoTIFF();
-
-    if (!bRasterLoaded)
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Flood Animation] Failed to load frame %03d."),
-            FrameIndex
-        );
-        return;
-    }
-
-    // 根據新 Raster 生成水面
-    GenerateFullWaterMesh();
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Flood Animation] Frame %03d completed. ValidPixels=%d, MaxDepth=%.6f m"),
-        FrameIndex,
-        ValidPixelCount,
-        MaxDepth
-    );
-}
-
-// 切換到下一個時間點
-void AGeoTIFFReaderActor::AdvanceToNextFrame()
-{
-    const int32 NextFrameIndex = CurrentFrameIndex + 1;
-
-    // 所有影格播放完畢，停止 Timer
-    if (NextFrameIndex >= TotalFrameCount)
-    {
-        GetWorldTimerManager().ClearTimer(AnimationTimerHandle);
-
-        UE_LOG(
-            LogTemp,
-            Warning,
-            TEXT("[Flood Animation] Animation completed.")
-        );
-
-        return;
-    }
-
-    CurrentFrameIndex = NextFrameIndex;
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Flood Animation] Advancing to frame %03d."),
-        CurrentFrameIndex
-    );
-
-    LoadAndGenerateFrame(CurrentFrameIndex);
-}
-
-void AGeoTIFFReaderActor::GenerateWaterMesh(
+void AGeoTIFFReaderActor::GenerateTerrainMesh(
     int32 StartCol,
     int32 StartRow,
     int32 RegionWidth,
     int32 RegionHeight
 )
 {
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("========== Generating Water Mesh ==========")
-    );
-
-    if (!bRasterLoaded || !bTerrainLoaded || !WaterMesh)
+    if (!bTerrainLoaded || !IsValid(TerrainMesh))
     {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Mesh] Raster, DEM or WaterMesh is unavailable.")
-        );
         return;
     }
 
-    if (RegionWidth < 2 || RegionHeight < 2 ||
-        StartCol < 0 || StartRow < 0 ||
-        StartCol + RegionWidth > RasterWidth ||
-        StartRow + RegionHeight > RasterHeight)
+    if (RegionWidth < 2 ||
+        RegionHeight < 2 ||
+        StartCol < 0 ||
+        StartRow < 0 ||
+        StartCol + RegionWidth > TerrainWidth ||
+        StartRow + RegionHeight > TerrainHeight)
     {
         UE_LOG(
             LogTemp,
             Error,
-            TEXT("[Mesh] Invalid test region.")
+            TEXT("[Terrain] Invalid mesh region.")
         );
+
         return;
     }
 
     TArray<FVector> Vertices;
     TArray<int32> Triangles;
 
-    // 每個像素對應一個頂點索引。
-    // INDEX_NONE 代表該像素無有效水深。
     TArray<int32> PixelToVertex;
+
     PixelToVertex.Init(
         INDEX_NONE,
         RegionWidth * RegionHeight
     );
 
-    int32 ValidVertexCount = 0;
-
-    // ------------------------------------------------
-    // 1. 建立頂點
-    // ------------------------------------------------
-
-    for (int32 Row = 0; Row < RegionHeight; Row++)
+    // 1. 建立地形頂點
+    for (int32 Row = 0;
+         Row < RegionHeight;
+         ++Row)
     {
-        for (int32 Col = 0; Col < RegionWidth; Col++)
+        for (int32 Col = 0;
+             Col < RegionWidth;
+             ++Col)
         {
-            const int32 RasterCol = StartCol + Col;
-            const int32 RasterRow = StartRow + Row;
+            const int32 RasterCol =
+                StartCol + Col;
 
-            const int32 WaterIndex =
-                RasterRow * RasterWidth + RasterCol;
+            const int32 RasterRow =
+                StartRow + Row;
 
-            if (!RasterData.IsValidIndex(WaterIndex))
+            const int32 TerrainIndex =
+                RasterRow * TerrainWidth + RasterCol;
+
+            if (!TerrainData.IsValidIndex(TerrainIndex) ||
+                !TerrainValidMask.IsValidIndex(TerrainIndex))
             {
                 continue;
             }
 
-            const float WaterDepth = RasterData[WaterIndex];
-
-            // 排除 NoData、無效數值及沒有實際淹水的像素
-            if (!std::isfinite(WaterDepth) || WaterDepth <= 0.001f)
+            if (TerrainValidMask[TerrainIndex] != 1)
             {
                 continue;
             }
 
-            // 計算水深像素中心的 TWD97 座標
             const double WorldX =
-                GeoTransform[0] +
-                (RasterCol + 0.5) * GeoTransform[1] +
-                (RasterRow + 0.5) * GeoTransform[2];
+                TerrainOriginX +
+                (RasterCol + 0.5) * TerrainPixelSizeX;
 
             const double WorldY =
-                GeoTransform[3] +
-                (RasterCol + 0.5) * GeoTransform[4] +
-                (RasterRow + 0.5) * GeoTransform[5];
+                TerrainOriginY +
+                (RasterRow + 0.5) * TerrainPixelSizeY;
 
-            // 對應 DEM 地形高程
-            float TerrainElevation = 0.0f;
+            const double Elevation =
+                TerrainData[TerrainIndex];
 
-            if (!SampleTerrainBilinear(
-                WorldX,
-                WorldY,
-                TerrainElevation
-            ))
-            {
-                continue;
-            }
-
-            // 轉換成 UE Local Coordinates
             FVector LocalPosition;
 
-            if (!RasterPixelToLocalUE(
-                RasterCol,
-                RasterRow,
-                LocalPosition
-            ))
-            {
-                continue;
-            }
-
-            // 使用完整 GeoTIFF 的中心作為統一座標原點
-            // 每個區塊都使用相同的座標基準，避免重疊
-
-            const double GlobalCenterX =
-                RasterWidth * 1000.0;
-
-            const double GlobalCenterY =
-                RasterHeight * 1000.0;
-
-            LocalPosition.X -= GlobalCenterX;
-            LocalPosition.Y += GlobalCenterY;
-
-            // 地形高程 + 水深，單位 m 轉成 UE cm
-            const double WaterSurfaceElevation =
-                TerrainElevation + WaterDepth;
-
-            LocalPosition.Z =
-                WaterSurfaceElevation * 100.0;
-
-            const int32 VertexIndex = Vertices.Add(
+            RasterCoordinateToLocalUE(
+                WorldX,
+                WorldY,
+                Elevation,
                 LocalPosition
             );
 
-            const int32 LocalPixelIndex =
+            const int32 VertexIndex =
+                Vertices.Add(LocalPosition);
+
+            const int32 LocalIndex =
                 Row * RegionWidth + Col;
 
-            PixelToVertex[LocalPixelIndex] =
+            PixelToVertex[LocalIndex] =
                 VertexIndex;
-
-            ValidVertexCount++;
         }
     }
 
-    // ------------------------------------------------
-    // 2. 建立三角形
-    // ------------------------------------------------
-
-    int32 TriangleCount = 0;
-
-    for (int32 Row = 0; Row < RegionHeight - 1; Row++)
+    // 2. 建立地形三角形
+    for (int32 Row = 0;
+         Row < RegionHeight - 1;
+         ++Row)
     {
-        for (int32 Col = 0; Col < RegionWidth - 1; Col++)
+        for (int32 Col = 0;
+             Col < RegionWidth - 1;
+             ++Col)
         {
             const int32 TL =
-                PixelToVertex[Row * RegionWidth + Col];
+                PixelToVertex[
+                    Row * RegionWidth + Col
+                ];
 
             const int32 TR =
-                PixelToVertex[Row * RegionWidth + Col + 1];
+                PixelToVertex[
+                    Row * RegionWidth + Col + 1
+                ];
 
             const int32 BL =
-                PixelToVertex[(Row + 1) * RegionWidth + Col];
+                PixelToVertex[
+                    (Row + 1) * RegionWidth + Col
+                ];
 
             const int32 BR =
-                PixelToVertex[(Row + 1) * RegionWidth + Col + 1];
+                PixelToVertex[
+                    (Row + 1) * RegionWidth + Col + 1
+                ];
 
-            // 四個角落都必須有有效頂點
             if (TL == INDEX_NONE ||
                 TR == INDEX_NONE ||
                 BL == INDEX_NONE ||
@@ -1103,55 +1199,488 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
             Triangles.Add(TR);
             Triangles.Add(BL);
             Triangles.Add(BR);
+        }
+    }
 
-            TriangleCount += 2;
+    if (Vertices.Num() == 0 ||
+        Triangles.Num() == 0)
+    {
+        return;
+    }
+
+    // 3. 建立 Mesh Component
+    const int32 ChunkIndex =
+        TerrainMeshChunks.Num();
+
+    UProceduralMeshComponent* ChunkMesh = nullptr;
+
+    if (ChunkIndex == 0)
+    {
+        ChunkMesh = TerrainMesh;
+    }
+    else
+    {
+        const FName ComponentName(
+            *FString::Printf(
+                TEXT("TerrainMesh_Chunk_%03d"),
+                ChunkIndex
+            )
+        );
+
+        ChunkMesh =
+            NewObject<UProceduralMeshComponent>(
+                this,
+                ComponentName
+            );
+
+        if (!IsValid(ChunkMesh))
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[Terrain] Failed to create chunk.")
+            );
+
+            return;
+        }
+
+        AddInstanceComponent(ChunkMesh);
+
+        ChunkMesh->SetupAttachment(
+            GetRootComponent()
+        );
+
+        ChunkMesh->SetCollisionEnabled(
+            ECollisionEnabled::NoCollision
+        );
+
+        ChunkMesh->RegisterComponent();
+    }
+
+    // 4. 建立 Mesh Section
+    ChunkMesh->CreateMeshSection(
+        0,
+        Vertices,
+        Triangles,
+        TArray<FVector>(),
+        TArray<FVector2D>(),
+        TArray<FColor>(),
+        TArray<FProcMeshTangent>(),
+        false
+    );
+
+    if (TerrainMaterial)
+    {
+        ChunkMesh->SetMaterial(
+            0,
+            TerrainMaterial.Get()
+        );
+    }
+
+    TerrainMeshChunks.Add(ChunkMesh);
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[Terrain] Chunk %d: Vertices=%d Triangles=%d"),
+        ChunkIndex,
+        Vertices.Num(),
+        Triangles.Num() / 3
+    );
+}
+
+
+// ======================================================
+// Generate Full Water Mesh
+// ======================================================
+
+void AGeoTIFFReaderActor::GenerateFullWaterMesh()
+{
+    if (!bRasterLoaded ||
+        !bTerrainLoaded ||
+        !IsValid(WaterMesh))
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[Mesh] Raster, DEM or WaterMesh unavailable.")
+        );
+
+        return;
+    }
+
+    const int32 ChunkSize = 100;
+
+    int32 GeneratedChunkCount = 0;
+
+    // 每個區塊額外包含一列/欄邊界頂點，
+    // 避免區塊交界處缺少三角形。
+    for (int32 Row = 0;
+         Row < RasterHeight - 1;
+         Row += ChunkSize)
+    {
+        for (int32 Col = 0;
+             Col < RasterWidth - 1;
+             Col += ChunkSize)
+        {
+            const int32 RegionWidth =
+                FMath::Min(
+                    ChunkSize + 1,
+                    RasterWidth - Col
+                );
+
+            const int32 RegionHeight =
+                FMath::Min(
+                    ChunkSize + 1,
+                    RasterHeight - Row
+                );
+
+            GenerateWaterMesh(
+                Col,
+                Row,
+                RegionWidth,
+                RegionHeight
+            );
+
+            ++GeneratedChunkCount;
         }
     }
 
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[Mesh] Valid Vertices: %d"),
-        ValidVertexCount
+        TEXT("[Mesh] Full water mesh generated. Chunks=%d"),
+        GeneratedChunkCount
     );
+}
 
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Mesh] Triangles: %d"),
-        TriangleCount
-    );
 
-    if (Vertices.Num() == 0 || Triangles.Num() == 0)
+// ======================================================
+// Load And Generate Frame
+// ======================================================
+
+void AGeoTIFFReaderActor::LoadAndGenerateFrame(
+    int32 FrameIndex
+)
+{
+    if (FrameIndex < 0 ||
+        FrameIndex >= TotalFrameCount)
     {
         UE_LOG(
             LogTemp,
             Error,
-            TEXT("[Mesh] No valid mesh geometry generated.")
+            TEXT("[Animation] Invalid frame index: %d"),
+            FrameIndex
         );
+
         return;
     }
 
-    // ------------------------------------------------
-    // 3. 建立 Procedural Mesh Section
-    // ------------------------------------------------
+    if (!bTerrainLoaded)
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[Animation] DEM is not loaded.")
+        );
 
-    // ================================================
-    // Create Independent Mesh Component for Each Chunk
-    // ================================================
+        return;
+    }
 
-    const int32 ChunkIndex = WaterMeshChunks.Num();
+    // CSV 檔名 frame_000.csv、frame_001.csv ...
+    const FString CSVPath =
+        FPaths::Combine(
+            PredictionDirectory,
+            FString::Printf(
+                TEXT("frame_%03d.csv"),
+                FrameIndex
+            )
+        );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[Animation] Loading frame %03d: %s"),
+        FrameIndex,
+        *CSVPath
+    );
+
+    if (!LoadWaterCSV(CSVPath))
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[Animation] Failed to load frame %03d."),
+            FrameIndex
+        );
+
+        return;
+    }
+
+    ClearWaterMesh();
+    GenerateFullWaterMesh();
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[Animation] Frame %03d completed. Time=%.2f sec ValidPixels=%d MaxDepth=%.6f m"),
+        FrameIndex,
+        CurrentFrameTimeSeconds,
+        ValidPixelCount,
+        MaxDepth
+    );
+}
+
+
+// ======================================================
+// Advance To Next Frame
+// ======================================================
+
+void AGeoTIFFReaderActor::AdvanceToNextFrame()
+{
+    const int32 NextFrameIndex =
+        CurrentFrameIndex + 1;
+
+    if (NextFrameIndex >= TotalFrameCount)
+    {
+        GetWorldTimerManager().ClearTimer(
+            AnimationTimerHandle
+        );
+
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[Animation] Animation completed.")
+        );
+
+        return;
+    }
+
+    CurrentFrameIndex = NextFrameIndex;
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[Animation] Advancing to frame %03d."),
+        CurrentFrameIndex
+    );
+
+    LoadAndGenerateFrame(CurrentFrameIndex);
+}
+
+
+// ======================================================
+// Generate Water Mesh
+// ======================================================
+
+void AGeoTIFFReaderActor::GenerateWaterMesh(
+    int32 StartCol,
+    int32 StartRow,
+    int32 RegionWidth,
+    int32 RegionHeight
+)
+{
+    if (!bRasterLoaded ||
+        !bTerrainLoaded ||
+        !IsValid(WaterMesh))
+    {
+        return;
+    }
+
+    if (RegionWidth < 2 ||
+        RegionHeight < 2 ||
+        StartCol < 0 ||
+        StartRow < 0 ||
+        StartCol + RegionWidth > RasterWidth ||
+        StartRow + RegionHeight > RasterHeight)
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[Mesh] Invalid region.")
+        );
+
+        return;
+    }
+
+    TArray<FVector> Vertices;
+    TArray<int32> Triangles;
+
+    TArray<int32> PixelToVertex;
+
+    PixelToVertex.Init(
+        INDEX_NONE,
+        RegionWidth * RegionHeight
+    );
+
+    int32 ValidVertexCount = 0;
+
+    // ------------------------------------------
+    // 1. Generate vertices
+    // ------------------------------------------
+
+    for (int32 Row = 0;
+         Row < RegionHeight;
+         ++Row)
+    {
+        for (int32 Col = 0;
+             Col < RegionWidth;
+             ++Col)
+        {
+            const int32 RasterCol =
+                StartCol + Col;
+
+            const int32 RasterRow =
+                StartRow + Row;
+
+            const int32 WaterIndex =
+                RasterRow * RasterWidth + RasterCol;
+
+            if (!RasterData.IsValidIndex(WaterIndex) ||
+                !RasterValidMask.IsValidIndex(WaterIndex))
+            {
+                continue;
+            }
+
+            if (RasterValidMask[WaterIndex] != 1)
+            {
+                continue;
+            }
+
+            const float WaterDepth =
+                RasterData[WaterIndex];
+
+            // 沒有實際淹水就不生成水面
+            if (!std::isfinite(WaterDepth) ||
+                WaterDepth <= 0.001f)
+            {
+                continue;
+            }
+
+            // 取得 TWD97 像素中心座標
+            const double WorldX =
+                WaterOriginX +
+                (RasterCol + 0.5) * WaterPixelSizeX;
+
+            const double WorldY =
+                WaterOriginY +
+                (RasterRow + 0.5) * WaterPixelSizeY;
+
+            // 從 DEM CSV 取得地形高程
+            float TerrainElevation = 0.0f;
+
+            if (!SampleTerrainBilinear(
+                WorldX,
+                WorldY,
+                TerrainElevation
+            ))
+            {
+                continue;
+            }
+
+            // 轉換成 UE 座標
+            // 地形高程 + 水深
+            const double WaterSurfaceElevation =
+                TerrainElevation + WaterDepth;
+
+            // 使用共用 TWD97 原點轉換座標
+            FVector LocalPosition;
+
+            RasterCoordinateToLocalUE(
+                WorldX,
+                WorldY,
+                WaterSurfaceElevation,
+                LocalPosition
+            );
+
+            const int32 VertexIndex =
+                Vertices.Add(LocalPosition);
+
+            const int32 LocalPixelIndex =
+                Row * RegionWidth + Col;
+
+            PixelToVertex[LocalPixelIndex] =
+                VertexIndex;
+
+            ++ValidVertexCount;
+        }
+    }
+
+    // ------------------------------------------
+    // 2. Generate triangles
+    // ------------------------------------------
+
+    int32 TriangleCount = 0;
+
+    for (int32 Row = 0;
+         Row < RegionHeight - 1;
+         ++Row)
+    {
+        for (int32 Col = 0;
+             Col < RegionWidth - 1;
+             ++Col)
+        {
+            const int32 TL =
+                PixelToVertex[
+                    Row * RegionWidth + Col
+                ];
+
+            const int32 TR =
+                PixelToVertex[
+                    Row * RegionWidth + Col + 1
+                ];
+
+            const int32 BL =
+                PixelToVertex[
+                    (Row + 1) * RegionWidth + Col
+                ];
+
+            const int32 BR =
+                PixelToVertex[
+                    (Row + 1) * RegionWidth + Col + 1
+                ];
+
+            if (TL == INDEX_NONE ||
+                TR == INDEX_NONE ||
+                BL == INDEX_NONE ||
+                BR == INDEX_NONE)
+            {
+                continue;
+            }
+
+            Triangles.Add(TL);
+            Triangles.Add(BL);
+            Triangles.Add(TR);
+
+            Triangles.Add(TR);
+            Triangles.Add(BL);
+            Triangles.Add(BR);
+
+            TriangleCount += 2;
+        }
+    }
+
+    if (Vertices.Num() == 0 ||
+        Triangles.Num() == 0)
+    {
+        return;
+    }
+
+    // ------------------------------------------
+    // 3. Create Mesh Component
+    // ------------------------------------------
+
+    const int32 ChunkIndex =
+        WaterMeshChunks.Num();
 
     UProceduralMeshComponent* ChunkMesh = nullptr;
 
-    // 第一個區塊使用原本的 Root WaterMesh
     if (ChunkIndex == 0)
     {
         ChunkMesh = WaterMesh;
     }
     else
     {
-        // 建立新的 Procedural Mesh Component
         const FName ComponentName(
             *FString::Printf(
                 TEXT("WaterMesh_Chunk_%03d"),
@@ -1159,34 +1688,33 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
             )
         );
 
-        ChunkMesh = NewObject<UProceduralMeshComponent>(
-            this,
-            ComponentName
-        );
+        ChunkMesh =
+            NewObject<UProceduralMeshComponent>(
+                this,
+                ComponentName
+            );
 
-        if (!ChunkMesh)
+        if (!IsValid(ChunkMesh))
         {
             UE_LOG(
                 LogTemp,
                 Error,
-                TEXT("[Mesh] Failed to create chunk component.")
+                TEXT("[Mesh] Failed to create component.")
             );
 
             return;
         }
 
-        // 加入 Actor
         AddInstanceComponent(ChunkMesh);
 
-        // 附加到 Root Component
-        ChunkMesh->SetupAttachment(GetRootComponent());
+        ChunkMesh->SetupAttachment(
+            GetRootComponent()
+        );
 
-        // 設定無碰撞
         ChunkMesh->SetCollisionEnabled(
             ECollisionEnabled::NoCollision
         );
 
-        // 註冊 Component
         ChunkMesh->RegisterComponent();
     }
 
@@ -1202,27 +1730,14 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
         false
     );
 
-    // 指派材質
     if (WaterMaterial)
     {
-        ChunkMesh->SetMaterial(0, WaterMaterial);
-
-        UE_LOG(
-            LogTemp,
-            Warning,
-            TEXT("[Mesh] Water material assigned.")
-        );
-    }
-    else
-    {
-        UE_LOG(
-            LogTemp,
-            Warning,
-            TEXT("[Mesh] WaterMaterial is not assigned.")
+        ChunkMesh->SetMaterial(
+            0,
+            WaterMaterial.Get()
         );
     }
 
-    // 記錄區塊
     WaterMeshChunks.Add(ChunkMesh);
 
     UE_LOG(
@@ -1230,341 +1745,1549 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
         Warning,
         TEXT("[Mesh] Chunk %d created. Vertices=%d Triangles=%d"),
         ChunkIndex,
-        Vertices.Num(),
-        Triangles.Num()
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Mesh] Water mesh generated successfully.")
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("========== Water Mesh Completed ==========")
+        ValidVertexCount,
+        TriangleCount
     );
 }
 
 
+// ======================================================
+// Generate Water Mesh Test
+// ======================================================
 
 void AGeoTIFFReaderActor::GenerateWaterMeshTest()
 {
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("========== Generate Water Mesh Test ==========")
-    );
-
-    if (!WaterMesh || !bRasterLoaded || !bTerrainLoaded)
+    if (!bRasterLoaded || !bTerrainLoaded)
     {
         UE_LOG(
             LogTemp,
             Error,
-            TEXT("[Mesh] Required components or raster data missing.")
+            TEXT("[Mesh Test] Required data missing.")
         );
+
         return;
     }
 
-    // 測試區域：40 x 40 pixels
     const int32 CenterCol = 370;
     const int32 CenterRow = 239;
 
     const int32 PatchWidth = 40;
     const int32 PatchHeight = 40;
 
-    const int32 StartCol = CenterCol - PatchWidth / 2;
-    const int32 StartRow = CenterRow - PatchHeight / 2;
+    const int32 StartCol =
+        CenterCol - PatchWidth / 2;
 
-    const int32 EndCol = StartCol + PatchWidth;
-    const int32 EndRow = StartRow + PatchHeight;
+    const int32 StartRow =
+        CenterRow - PatchHeight / 2;
 
-    if (StartCol < 0 || StartRow < 0 ||
-        EndCol > RasterWidth || EndRow > RasterHeight)
-    {
-        UE_LOG(LogTemp, Error, TEXT("[Mesh] Patch out of bounds."));
-        return;
-    }
+    ClearWaterMesh();
 
-    const int32 VertexCount = PatchWidth * PatchHeight;
-
-    TArray<FVector> Vertices;
-    TArray<FVector2D> UV0;
-    TArray<FColor> VertexColors;
-    TArray<uint8> ValidMask;
-    TArray<int32> Triangles;
-
-    Vertices.SetNumZeroed(VertexCount);
-    UV0.SetNumZeroed(VertexCount);
-    VertexColors.SetNumZeroed(VertexCount);
-    ValidMask.Init(0, VertexCount);
-
-    // 以測試區域中心作為 Local XY 原點
-    FVector CenterPosition;
-
-    if (!RasterPixelToLocalUE(
-        CenterCol,
-        CenterRow,
-        CenterPosition))
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Mesh] Failed to calculate center position.")
-        );
-        return;
-    }
-
-    int32 ValidVertexCount = 0;
-
-    // 第一階段：建立頂點
-    for (int32 Row = 0; Row < PatchHeight; Row++)
-    {
-        for (int32 Col = 0; Col < PatchWidth; Col++)
-        {
-            const int32 RasterCol = StartCol + Col;
-            const int32 RasterRow = StartRow + Row;
-
-            const int32 RasterIndex =
-                RasterRow * RasterWidth + RasterCol;
-
-            const int32 VertexIndex =
-                Row * PatchWidth + Col;
-
-            if (!RasterData.IsValidIndex(RasterIndex))
-            {
-                continue;
-            }
-
-            const float WaterDepth = RasterData[RasterIndex];
-
-            // 排除 NaN / Inf / NoData
-            if (!std::isfinite(WaterDepth))
-            {
-                continue;
-            }
-
-            // 取得水深像素中心的 TWD97 座標
-            const double WorldX =
-                GeoTransform[0] +
-                (RasterCol + 0.5) * GeoTransform[1] +
-                (RasterRow + 0.5) * GeoTransform[2];
-
-            const double WorldY =
-                GeoTransform[3] +
-                (RasterCol + 0.5) * GeoTransform[4] +
-                (RasterRow + 0.5) * GeoTransform[5];
-
-            // DEM 雙線性插值
-            float TerrainElevation = 0.0f;
-
-            if (!SampleTerrainBilinear(
-                WorldX,
-                WorldY,
-                TerrainElevation))
-            {
-                continue;
-            }
-
-            // 水面高程（公尺）
-            const float WaterSurfaceElevation =
-                TerrainElevation + WaterDepth;
-
-            // 轉換成 UE Local Coordinates
-            FVector LocalPosition;
-
-            if (!RasterPixelToLocalUE(
-                RasterCol,
-                RasterRow,
-                LocalPosition))
-            {
-                continue;
-            }
-
-            // 測試用：將測試區域中心移至 Actor 原點
-            LocalPosition.X -= CenterPosition.X;
-            LocalPosition.Y -= CenterPosition.Y;
-
-            // 公尺轉換成 UE 公分
-            LocalPosition.Z = WaterSurfaceElevation * 100.0f;
-
-            Vertices[VertexIndex] = LocalPosition;
-
-            UV0[VertexIndex] = FVector2D(
-                static_cast<float>(Col) / (PatchWidth - 1),
-                static_cast<float>(Row) / (PatchHeight - 1)
-            );
-
-            VertexColors[VertexIndex] =
-                FColor(0, 120, 255, 255);
-
-            ValidMask[VertexIndex] = 1;
-
-            ValidVertexCount++;
-        }
-    }
-
-    // 第二階段：建立三角形
-    int32 ValidCellCount = 0;
-
-    for (int32 Row = 0; Row < PatchHeight - 1; Row++)
-    {
-        for (int32 Col = 0; Col < PatchWidth - 1; Col++)
-        {
-            const int32 TopLeft =
-                Row * PatchWidth + Col;
-
-            const int32 TopRight =
-                TopLeft + 1;
-
-            const int32 BottomLeft =
-                (Row + 1) * PatchWidth + Col;
-
-            const int32 BottomRight =
-                BottomLeft + 1;
-
-            // 四個頂點都有效才建立面
-            if (!ValidMask[TopLeft] ||
-                !ValidMask[TopRight] ||
-                !ValidMask[BottomLeft] ||
-                !ValidMask[BottomRight])
-            {
-                continue;
-            }
-
-            // 第一個三角形
-            Triangles.Add(TopLeft);
-            Triangles.Add(BottomLeft);
-            Triangles.Add(TopRight);
-
-            // 第二個三角形
-            Triangles.Add(TopRight);
-            Triangles.Add(BottomLeft);
-            Triangles.Add(BottomRight);
-
-            ValidCellCount++;
-        }
-    }
-
-    if (Triangles.Num() == 0)
-    {
-        UE_LOG(
-            LogTemp,
-            Error,
-            TEXT("[Mesh] No valid triangles generated.")
-        );
-        return;
-    }
-
-    // 第三階段：建立 Procedural Mesh
-    TArray<FVector> Normals;
-    TArray<FProcMeshTangent> Tangents;
-
-    WaterMesh->ClearAllMeshSections();
-
-    WaterMesh->CreateMeshSection(
-        0,
-        Vertices,
-        Triangles,
-        Normals,
-        UV0,
-        VertexColors,
-        Tangents,
-        false
+    GenerateWaterMesh(
+        StartCol,
+        StartRow,
+        PatchWidth,
+        PatchHeight
     );
 
     UE_LOG(
         LogTemp,
         Warning,
-        TEXT("[Mesh] Valid Vertices: %d / %d"),
-        ValidVertexCount,
-        VertexCount
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Mesh] Valid Cells: %d"),
-        ValidCellCount
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Mesh] Triangle Count: %d"),
-        Triangles.Num() / 3
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Mesh] Water Mesh Created Successfully.")
-    );
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("========== Water Mesh Test Completed ==========")
+        TEXT("[Mesh Test] Test patch generated.")
     );
 }
 
 
-bool AGeoTIFFReaderActor::RasterPixelToLocalUE(
-    int32 Col,
-    int32 Row,
-    FVector& OutPosition
-) const
+// ======================================================
+// Tick
+// ======================================================
+
+void AGeoTIFFReaderActor::Tick(float DeltaTime)
 {
-    // 確認 Raster 已經成功載入
+    Super::Tick(DeltaTime);
+}
+
+
+void AGeoTIFFReaderActor::PollLatestPrediction()
+{
+    if (bPredictionSyncShuttingDown ||
+        !bEnablePredictionAutoSync ||
+        bPredictionInProgress ||
+        bPredictionScanInProgress ||
+        bPredictionValidationInProgress)
+    {
+        return;
+    }
+
+    UE_LOG(
+        LogTemp,
+        Log,
+        TEXT("[PINN Sync] Scanning prediction directory: %s"),
+        *UserPredictionsRoot
+    );
+
+    bPredictionScanInProgress = true;
+
+    const FString RootDirectory = UserPredictionsRoot;
+    const TWeakObjectPtr<AGeoTIFFReaderActor> WeakThis(this);
+
+    Async(
+        EAsyncExecution::ThreadPool,
+        [WeakThis, RootDirectory]()
+        {
+            FString Directory;
+            FString FrameSignature;
+            FString ErrorMessage;
+            TArray<FString> FrameFiles;
+
+            const bool bFound =
+                AGeoTIFFReaderActor::FindLatestPredictionDirectory(
+                    RootDirectory,
+                    Directory,
+                    FrameFiles,
+                    FrameSignature,
+                    ErrorMessage
+                );
+
+            AsyncTask(
+                ENamedThreads::GameThread,
+                [WeakThis,
+                 bFound,
+                 Directory = MoveTemp(Directory),
+                 FrameFiles = MoveTemp(FrameFiles),
+                 FrameSignature = MoveTemp(FrameSignature),
+                 ErrorMessage = MoveTemp(ErrorMessage)]() mutable
+                {
+                    if (!WeakThis.IsValid())
+                    {
+                        return;
+                    }
+
+                    AGeoTIFFReaderActor* Actor = WeakThis.Get();
+                    if (Actor->bPredictionSyncShuttingDown)
+                    {
+                        return;
+                    }
+
+                    Actor->bPredictionScanInProgress = false;
+                    Actor->HandlePredictionScanResult(
+                        bFound,
+                        Directory,
+                        FrameFiles,
+                        FrameSignature,
+                        ErrorMessage
+                    );
+                }
+            );
+        }
+    );
+}
+
+
+void AGeoTIFFReaderActor::HandlePredictionScanResult(
+    bool bFound,
+    const FString& Directory,
+    const TArray<FString>& FrameFiles,
+    const FString& FrameSignature,
+    const FString& ErrorMessage
+)
+{
+    if (!bFound)
+    {
+        PendingPredictionDirectory.Empty();
+        LastPredictionFrameSignature.Empty();
+        PredictionStablePollCount = 0;
+
+        if (!ErrorMessage.IsEmpty())
+        {
+            if (ErrorMessage.StartsWith(TEXT("No prediction_*")))
+            {
+                UE_LOG(
+                    LogTemp,
+                    Verbose,
+                    TEXT("[PINN Sync] Waiting for CSV completion: %s"),
+                    *ErrorMessage
+                );
+            }
+            else
+            {
+                UE_LOG(
+                    LogTemp,
+                    Warning,
+                    TEXT("[PINN Sync] Error: %s"),
+                    *ErrorMessage
+                );
+            }
+        }
+
+        return;
+    }
+
+    if (Directory.Equals(
+        LastLoadedPredictionDirectory,
+        ESearchCase::IgnoreCase
+    ))
+    {
+        PendingPredictionDirectory.Empty();
+        LastPredictionFrameSignature.Empty();
+        PredictionStablePollCount = 0;
+        return;
+    }
+
+    if (!Directory.Equals(
+        PendingPredictionDirectory,
+        ESearchCase::IgnoreCase
+    ))
+    {
+        PendingPredictionDirectory = Directory;
+        LastPredictionFrameSignature = FrameSignature;
+        PredictionStablePollCount = 1;
+
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[PINN Sync] New prediction detected: %s"),
+            *Directory
+        );
+    }
+    else if (FrameSignature == LastPredictionFrameSignature)
+    {
+        ++PredictionStablePollCount;
+    }
+    else
+    {
+        LastPredictionFrameSignature = FrameSignature;
+        PredictionStablePollCount = 1;
+    }
+
+    if (PredictionStablePollCount < 3)
+    {
+        UE_LOG(
+            LogTemp,
+            Log,
+            TEXT("[PINN Sync] Waiting for CSV completion (%d/3 stable checks)."),
+            PredictionStablePollCount
+        );
+
+        return;
+    }
+
+    if (bPredictionValidationInProgress)
+    {
+        return;
+    }
+
+    bPredictionValidationInProgress = true;
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN Sync] Prediction files stable: %s"),
+        *Directory
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN Sync] Validating CSV files.")
+    );
+
+    const FString RootDirectory = UserPredictionsRoot;
+    const FString CandidateDirectory = Directory;
+    const FString CandidateSignature = FrameSignature;
+    const TArray<FString> CandidateFrameFiles = FrameFiles;
+    const int32 GridWidth = TerrainWidth;
+    const int32 GridHeight = TerrainHeight;
+    const double PixelOriginX = WaterOriginX;
+    const double PixelOriginY = WaterOriginY;
+    const double PixelSizeX = WaterPixelSizeX;
+    const double PixelSizeY = WaterPixelSizeY;
+    const TWeakObjectPtr<AGeoTIFFReaderActor> WeakThis(this);
+
+    Async(
+        EAsyncExecution::ThreadPool,
+        [WeakThis,
+         RootDirectory,
+         CandidateDirectory,
+         CandidateSignature,
+         CandidateFrameFiles,
+         GridWidth,
+         GridHeight,
+         PixelOriginX,
+         PixelOriginY,
+         PixelSizeX,
+         PixelSizeY]()
+        {
+            FString Error;
+            bool bValid =
+                AGeoTIFFReaderActor::ValidatePredictionFrames(
+                    CandidateFrameFiles,
+                    GridWidth,
+                    GridHeight,
+                    PixelOriginX,
+                    PixelOriginY,
+                    PixelSizeX,
+                    PixelSizeY,
+                    Error
+                );
+
+            if (bValid)
+            {
+                FString LatestDirectory;
+                FString LatestSignature;
+                FString ScanError;
+                TArray<FString> LatestFrameFiles;
+
+                if (!AGeoTIFFReaderActor::FindLatestPredictionDirectory(
+                    RootDirectory,
+                    LatestDirectory,
+                    LatestFrameFiles,
+                    LatestSignature,
+                    ScanError
+                ) ||
+                    !LatestDirectory.Equals(
+                        CandidateDirectory,
+                        ESearchCase::IgnoreCase
+                    ) ||
+                    LatestSignature != CandidateSignature)
+                {
+                    bValid = false;
+                    Error = TEXT("Prediction changed or was superseded during validation.");
+                }
+            }
+
+            AsyncTask(
+                ENamedThreads::GameThread,
+                [WeakThis,
+                 CandidateDirectory,
+                 CandidateSignature,
+                 CandidateFrameFiles,
+                 bValid,
+                 Error = MoveTemp(Error)]() mutable
+                {
+                    if (!WeakThis.IsValid())
+                    {
+                        return;
+                    }
+
+                    AGeoTIFFReaderActor* Actor = WeakThis.Get();
+                    if (Actor->bPredictionSyncShuttingDown)
+                    {
+                        return;
+                    }
+
+                    Actor->bPredictionValidationInProgress = false;
+                    Actor->HandlePredictionValidationResult(
+                        CandidateDirectory,
+                        CandidateSignature,
+                        CandidateFrameFiles,
+                        bValid,
+                        Error
+                    );
+                }
+            );
+        }
+    );
+}
+
+
+void AGeoTIFFReaderActor::HandlePredictionValidationResult(
+    const FString& Directory,
+    const FString& FrameSignature,
+    const TArray<FString>& FrameFiles,
+    bool bIsValid,
+    const FString& ErrorMessage
+)
+{
+    if (!Directory.Equals(
+            PendingPredictionDirectory,
+            ESearchCase::IgnoreCase
+        ) ||
+        FrameSignature != LastPredictionFrameSignature)
+    {
+        return;
+    }
+
+    if (bPredictionInProgress)
+    {
+        PredictionStablePollCount = 0;
+        return;
+    }
+
+    if (!bIsValid)
+    {
+        PredictionStablePollCount = 0;
+
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[PINN Sync] Error: CSV validation failed for %s: %s"),
+            *Directory,
+            *ErrorMessage
+        );
+
+        return;
+    }
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN Sync] CSV validation passed: %s"),
+        *Directory
+    );
+
+    const FString PreviousDirectory = PredictionDirectory;
+    const int32 PreviousFrameCount = TotalFrameCount;
+    const int32 PreviousFrameIndex = CurrentFrameIndex;
+    const FString PreviousStatus = PredictionStatus;
+    const bool bWasAnimationActive =
+        GetWorldTimerManager().IsTimerActive(AnimationTimerHandle);
+
+    if (!LoadPredictionFiles(FrameFiles))
+    {
+        PredictionStablePollCount = 0;
+
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[PINN Sync] Error: failed to load validated frame list for %s."),
+            *Directory
+        );
+
+        return;
+    }
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN Sync] Loading new prediction: %s"),
+        *Directory
+    );
+
+    CurrentFrameIndex = 0;
+
+    if (bAutoPlayNewPrediction)
+    {
+        StartFloodAnimation();
+    }
+    else
+    {
+        GetWorldTimerManager().ClearTimer(AnimationTimerHandle);
+        LoadAndGenerateFrame(CurrentFrameIndex);
+    }
+
     if (!bRasterLoaded)
     {
-        UE_LOG(LogTemp, Error,
-            TEXT("[Coordinate] Raster not loaded."));
-        return false;
+        GetWorldTimerManager().ClearTimer(AnimationTimerHandle);
+        PredictionDirectory = PreviousDirectory;
+        TotalFrameCount = PreviousFrameCount;
+        CurrentFrameIndex = PreviousFrameIndex;
+        PredictionStatus = PreviousStatus;
+
+        const FString PreviousFramePath = FPaths::Combine(
+            PreviousDirectory,
+            FString::Printf(
+                TEXT("frame_%03d.csv"),
+                PreviousFrameIndex
+            )
+        );
+
+        if (FPaths::FileExists(PreviousFramePath))
+        {
+            LoadWaterCSV(PreviousFramePath);
+        }
+
+        if (bWasAnimationActive && PreviousFrameCount > 1)
+        {
+            GetWorldTimerManager().SetTimer(
+                AnimationTimerHandle,
+                this,
+                &AGeoTIFFReaderActor::AdvanceToNextFrame,
+                FMath::Max(0.1f, FrameIntervalSeconds),
+                true
+            );
+        }
+
+        PredictionStablePollCount = 0;
+
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[PINN Sync] Error: first frame could not be loaded; previous water mesh was preserved.")
+        );
+
+        return;
     }
 
-    // 確認像素索引合法
-    if (Col < 0 || Col >= RasterWidth ||
-        Row < 0 || Row >= RasterHeight)
+    LastLoadedPredictionDirectory = Directory;
+    PendingPredictionDirectory.Empty();
+    LastPredictionFrameSignature.Empty();
+    PredictionStablePollCount = 0;
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN Sync] Prediction loaded successfully: %s (%d frames)."),
+        *Directory,
+        TotalFrameCount
+    );
+
+    if (bAutoPlayNewPrediction && TotalFrameCount > 1)
     {
-        UE_LOG(LogTemp, Error,
-            TEXT("[Coordinate] Invalid pixel: Col=%d Row=%d"),
-            Col, Row);
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[PINN Sync] Animation started.")
+        );
+    }
+}
+
+
+bool AGeoTIFFReaderActor::FindLatestPredictionDirectory(
+    const FString& RootDirectory,
+    FString& OutDirectory,
+    TArray<FString>& OutFrameFiles,
+    FString& OutFrameSignature,
+    FString& OutError
+)
+{
+    OutDirectory.Empty();
+    OutFrameFiles.Reset();
+    OutFrameSignature.Empty();
+    OutError.Empty();
+
+    const FString AbsoluteRoot =
+        FPaths::ConvertRelativePathToFull(RootDirectory);
+    const FFileStatData RootStat =
+        IFileManager::Get().GetStatData(*AbsoluteRoot);
+
+    if (!RootStat.bIsValid || !RootStat.bIsDirectory)
+    {
+        OutError = FString::Printf(
+            TEXT("Prediction root does not exist: %s"),
+            *AbsoluteRoot
+        );
+
         return false;
     }
 
-    // 使用像素中心位置，避免使用左上角邊界
-    const double PixelCenterX =
-        GeoTransform[0] +
-        (Col + 0.5) * GeoTransform[1] +
-        (Row + 0.5) * GeoTransform[2];
+    TArray<FString> CandidateDirectories;
+    IFileManager::Get().IterateDirectory(
+        *AbsoluteRoot,
+        [&CandidateDirectories](const TCHAR* Entry, bool bIsDirectory)
+        {
+            if (!bIsDirectory)
+            {
+                return true;
+            }
 
-    const double PixelCenterY =
-        GeoTransform[3] +
-        (Col + 0.5) * GeoTransform[4] +
-        (Row + 0.5) * GeoTransform[5];
+            const FString DirectoryName =
+                FPaths::GetCleanFilename(Entry);
 
-    // 轉換成相對於 GeoTIFF 左上角的 UE 座標
-    // 地理座標單位：公尺
-    // UE 座標單位：公分
-    const double LocalX =
-        (PixelCenterX - GeoTransform[0]) * 100.0;
+            if (DirectoryName.StartsWith(TEXT("prediction_")))
+            {
+                CandidateDirectories.Add(
+                    FPaths::ConvertRelativePathToFull(Entry)
+                );
+            }
 
-    const double LocalY =
-        (PixelCenterY - GeoTransform[3]) * 100.0;
+            return true;
+        }
+    );
 
-    OutPosition = FVector(
-        LocalX,
-        LocalY,
-        0.0
+    bool bHasBestCandidate = false;
+    bool bBestHasTimestamp = false;
+    int64 BestTimestamp = 0;
+    int64 BestModificationTicks = 0;
+    FString BestDirectory;
+    FString BestSignature;
+    TArray<FString> BestFrameFiles;
+
+    for (const FString& CandidateDirectory : CandidateDirectories)
+    {
+        TArray<FString> CandidateFrameFiles;
+        FString CandidateSignature;
+        FString CandidateError;
+        int64 CandidateModificationTicks = 0;
+
+        if (!BuildPredictionFrameSignature(
+            CandidateDirectory,
+            CandidateFrameFiles,
+            CandidateSignature,
+            CandidateModificationTicks,
+            CandidateError
+        ))
+        {
+            continue;
+        }
+
+        const FString DirectoryName =
+            FPaths::GetCleanFilename(CandidateDirectory);
+        int64 CandidateTimestamp = 0;
+        const bool bCandidateHasTimestamp =
+            ParsePredictionTimestamp(
+                DirectoryName,
+                CandidateTimestamp
+            );
+
+        const bool bIsNewer =
+            !bHasBestCandidate ||
+            (bCandidateHasTimestamp && !bBestHasTimestamp) ||
+            (bCandidateHasTimestamp == bBestHasTimestamp &&
+                bCandidateHasTimestamp &&
+                (CandidateTimestamp > BestTimestamp ||
+                    (CandidateTimestamp == BestTimestamp &&
+                        CandidateModificationTicks > BestModificationTicks))) ||
+            (!bCandidateHasTimestamp && !bBestHasTimestamp &&
+                CandidateModificationTicks > BestModificationTicks);
+
+        if (bIsNewer)
+        {
+            bHasBestCandidate = true;
+            bBestHasTimestamp = bCandidateHasTimestamp;
+            BestTimestamp = CandidateTimestamp;
+            BestModificationTicks = CandidateModificationTicks;
+            BestDirectory = CandidateDirectory;
+            BestSignature = CandidateSignature;
+            BestFrameFiles = MoveTemp(CandidateFrameFiles);
+        }
+    }
+
+    if (!bHasBestCandidate)
+    {
+        OutError = FString::Printf(
+            TEXT("No prediction_* directory with frame CSV files found under %s."),
+            *AbsoluteRoot
+        );
+
+        return false;
+    }
+
+    OutDirectory = MoveTemp(BestDirectory);
+    OutFrameFiles = MoveTemp(BestFrameFiles);
+    OutFrameSignature = MoveTemp(BestSignature);
+    return true;
+}
+
+
+bool AGeoTIFFReaderActor::BuildPredictionFrameSignature(
+    const FString& Directory,
+    TArray<FString>& OutFrameFiles,
+    FString& OutFrameSignature,
+    int64& OutLatestModificationTicks,
+    FString& OutError
+)
+{
+    OutFrameFiles.Reset();
+    OutFrameSignature.Empty();
+    OutLatestModificationTicks = 0;
+    OutError.Empty();
+
+    const FString AbsoluteDirectory =
+        FPaths::ConvertRelativePathToFull(Directory);
+
+    IFileManager::Get().IterateDirectory(
+        *AbsoluteDirectory,
+        [&OutFrameFiles](const TCHAR* Entry, bool bIsDirectory)
+        {
+            if (bIsDirectory)
+            {
+                return true;
+            }
+
+            const FString FileName =
+                FPaths::GetCleanFilename(Entry);
+            if (FPaths::GetBaseFilename(FileName).StartsWith(TEXT("frame_")) &&
+                FPaths::GetExtension(FileName).Equals(
+                    TEXT("csv"),
+                    ESearchCase::IgnoreCase
+                ))
+            {
+                OutFrameFiles.Add(
+                    FPaths::ConvertRelativePathToFull(Entry)
+                );
+            }
+
+            return true;
+        }
+    );
+
+    OutFrameFiles.Sort();
+    if (OutFrameFiles.IsEmpty())
+    {
+        OutError = TEXT("No frame CSV files found.");
+        return false;
+    }
+
+    const FFileStatData DirectoryStat =
+        IFileManager::Get().GetStatData(*AbsoluteDirectory);
+    if (!DirectoryStat.bIsValid || !DirectoryStat.bIsDirectory)
+    {
+        OutError = FString::Printf(
+            TEXT("Prediction directory is unavailable: %s"),
+            *AbsoluteDirectory
+        );
+
+        return false;
+    }
+
+    OutLatestModificationTicks =
+        DirectoryStat.ModificationTime.GetTicks();
+
+    OutFrameSignature = FString::Printf(
+        TEXT("count=%d;"),
+        OutFrameFiles.Num()
+    );
+
+    for (const FString& FrameFile : OutFrameFiles)
+    {
+        const FFileStatData FileStat =
+            IFileManager::Get().GetStatData(*FrameFile);
+
+        if (!FileStat.bIsValid ||
+            FileStat.bIsDirectory ||
+            FileStat.FileSize < 0)
+        {
+            OutError = FString::Printf(
+                TEXT("Unable to stat frame CSV: %s"),
+                *FrameFile
+            );
+
+            return false;
+        }
+
+        const int64 ModificationTicks =
+            FileStat.ModificationTime.GetTicks();
+        OutLatestModificationTicks = FMath::Max(
+            OutLatestModificationTicks,
+            ModificationTicks
+        );
+
+        OutFrameSignature += FString::Printf(
+            TEXT("%s|%lld|%lld;"),
+            *FPaths::GetCleanFilename(FrameFile),
+            static_cast<long long>(FileStat.FileSize),
+            static_cast<long long>(ModificationTicks)
+        );
+    }
+
+    return true;
+}
+
+
+bool AGeoTIFFReaderActor::ValidatePredictionFrames(
+    const TArray<FString>& FrameFiles,
+    int32 GridWidth,
+    int32 GridHeight,
+    double PixelOriginX,
+    double PixelOriginY,
+    double PixelSizeX,
+    double PixelSizeY,
+    FString& OutError
+)
+{
+    OutError.Empty();
+
+    if (FrameFiles.IsEmpty() || GridWidth <= 0 || GridHeight <= 0)
+    {
+        OutError = TEXT("Frame list or raster dimensions are invalid.");
+        return false;
+    }
+
+    static const TCHAR* ExpectedHeaders[] =
+    {
+        TEXT("time_s"),
+        TEXT("row"),
+        TEXT("col"),
+        TEXT("x_m"),
+        TEXT("y_m"),
+        TEXT("depth_m"),
+        TEXT("u_m_s"),
+        TEXT("v_m_s"),
+        TEXT("speed_m_s")
+    };
+
+    TArray<FString> SortedFrameFiles = FrameFiles;
+    SortedFrameFiles.Sort();
+
+    for (int32 FrameIndex = 0;
+         FrameIndex < SortedFrameFiles.Num();
+         ++FrameIndex)
+    {
+        const FString& FrameFile = SortedFrameFiles[FrameIndex];
+        const FString ExpectedName =
+            FString::Printf(TEXT("frame_%03d"), FrameIndex);
+
+        if (FPaths::GetBaseFilename(FrameFile) != ExpectedName ||
+            !FPaths::GetExtension(FrameFile).Equals(
+                TEXT("csv"),
+                ESearchCase::IgnoreCase
+            ))
+        {
+            OutError = FString::Printf(
+                TEXT("Frame sequence is not continuous at %s."),
+                *ExpectedName
+            );
+
+            return false;
+        }
+
+        FString FileContent;
+        if (!FFileHelper::LoadFileToString(FileContent, *FrameFile) ||
+            FileContent.IsEmpty())
+        {
+            OutError = FString::Printf(
+                TEXT("Frame CSV is unreadable or empty: %s"),
+                *FrameFile
+            );
+
+            return false;
+        }
+
+        TArray<FString> Lines;
+        FileContent.ParseIntoArrayLines(Lines, true);
+        if (Lines.Num() <= 1)
+        {
+            OutError = FString::Printf(
+                TEXT("Frame CSV has no data rows: %s"),
+                *FrameFile
+            );
+
+            return false;
+        }
+
+        TArray<FString> HeaderFields;
+        Lines[0].ParseIntoArray(HeaderFields, TEXT(","), false);
+        if (HeaderFields.Num() < UE_ARRAY_COUNT(ExpectedHeaders))
+        {
+            OutError = FString::Printf(
+                TEXT("Frame CSV is missing required columns: %s"),
+                *FrameFile
+            );
+
+            return false;
+        }
+
+        for (int32 HeaderIndex = 0;
+             HeaderIndex < UE_ARRAY_COUNT(ExpectedHeaders);
+             ++HeaderIndex)
+        {
+            HeaderFields[HeaderIndex].TrimStartAndEndInline();
+            if (HeaderIndex == 0 &&
+                !HeaderFields[HeaderIndex].IsEmpty() &&
+                HeaderFields[HeaderIndex][0] == TCHAR(0xFEFF))
+            {
+                HeaderFields[HeaderIndex].RemoveAt(
+                    0,
+                    1,
+                    EAllowShrinking::No
+                );
+            }
+
+            if (!HeaderFields[HeaderIndex].Equals(
+                ExpectedHeaders[HeaderIndex],
+                ESearchCase::IgnoreCase
+            ))
+            {
+                OutError = FString::Printf(
+                    TEXT("Unexpected CSV column %d in %s."),
+                    HeaderIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+        }
+
+        TArray<uint8> ValidCellMask;
+        ValidCellMask.Init(0, GridWidth * GridHeight);
+        int32 ValidCellCount = 0;
+
+        for (int32 LineIndex = 1;
+             LineIndex < Lines.Num();
+             ++LineIndex)
+        {
+            TArray<FString> Fields;
+            Lines[LineIndex].ParseIntoArray(Fields, TEXT(","), false);
+            if (Fields.Num() < UE_ARRAY_COUNT(ExpectedHeaders))
+            {
+                OutError = FString::Printf(
+                    TEXT("Invalid CSV row %d in %s."),
+                    LineIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+
+            double TimeSeconds = 0.0;
+            int32 Row = 0;
+            int32 Col = 0;
+            double WorldX = 0.0;
+            double WorldY = 0.0;
+            double Depth = 0.0;
+            double VelocityU = 0.0;
+            double VelocityV = 0.0;
+            double Speed = 0.0;
+
+            if (!FDefaultValueHelper::ParseDouble(Fields[0], TimeSeconds) ||
+                !FDefaultValueHelper::ParseInt(Fields[1], Row) ||
+                !FDefaultValueHelper::ParseInt(Fields[2], Col) ||
+                !FDefaultValueHelper::ParseDouble(Fields[3], WorldX) ||
+                !FDefaultValueHelper::ParseDouble(Fields[4], WorldY) ||
+                !FDefaultValueHelper::ParseDouble(Fields[5], Depth) ||
+                !FDefaultValueHelper::ParseDouble(Fields[6], VelocityU) ||
+                !FDefaultValueHelper::ParseDouble(Fields[7], VelocityV) ||
+                !FDefaultValueHelper::ParseDouble(Fields[8], Speed))
+            {
+                OutError = FString::Printf(
+                    TEXT("Non-numeric CSV value at row %d in %s."),
+                    LineIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+
+            if (Row < 0 || Row >= GridHeight ||
+                Col < 0 || Col >= GridWidth)
+            {
+                OutError = FString::Printf(
+                    TEXT("Grid index is out of range at row %d in %s."),
+                    LineIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+
+            if (!std::isfinite(TimeSeconds) ||
+                !std::isfinite(WorldX) ||
+                !std::isfinite(WorldY) ||
+                !std::isfinite(Depth) ||
+                !std::isfinite(VelocityU) ||
+                !std::isfinite(VelocityV) ||
+                !std::isfinite(Speed))
+            {
+                OutError = FString::Printf(
+                    TEXT("Non-finite CSV value at row %d in %s."),
+                    LineIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+
+            if (Depth < 0.0)
+            {
+                continue;
+            }
+
+            const double ExpectedX =
+                PixelOriginX + (Col + 0.5) * PixelSizeX;
+            const double ExpectedY =
+                PixelOriginY + (Row + 0.5) * PixelSizeY;
+
+            if (FMath::Abs(WorldX - ExpectedX) > 0.01 ||
+                FMath::Abs(WorldY - ExpectedY) > 0.01)
+            {
+                OutError = FString::Printf(
+                    TEXT("Coordinate mismatch at row %d in %s."),
+                    LineIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+
+            const int32 CellIndex = Row * GridWidth + Col;
+            if (ValidCellMask[CellIndex] != 0)
+            {
+                OutError = FString::Printf(
+                    TEXT("Duplicate grid cell at row %d in %s."),
+                    LineIndex,
+                    *FrameFile
+                );
+
+                return false;
+            }
+
+            ValidCellMask[CellIndex] = 1;
+            ++ValidCellCount;
+        }
+
+        if (ValidCellCount == 0)
+        {
+            OutError = FString::Printf(
+                TEXT("Frame CSV contains no valid cells: %s"),
+                *FrameFile
+            );
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+// ======================================================
+// Start Prediction
+// ======================================================
+
+
+void AGeoTIFFReaderActor::StartPrediction()
+{
+    // 防止重複送出預測請求
+    if (bPredictionInProgress)
+    {
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[PINN API] Prediction is already running.")
+        );
+        return;
+    }
+
+    // 基本參數檢查
+    if (RainfallIntensity < 0.0f ||
+        RainfallDurationHours <= 0.0f ||
+        SimulationHours <= 0.0f ||
+        IntervalMinutes <= 0.0f)
+    {
+        PredictionStatus = TEXT("Invalid input parameters");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Invalid input parameters.")
+        );
+        return;
+    }
+
+    // 建立 JSON Body
+    TSharedPtr<FJsonObject> JsonObject =
+        MakeShared<FJsonObject>();
+
+    JsonObject->SetNumberField(
+        TEXT("rainfall_mm_hr"),
+        RainfallIntensity
+    );
+
+    JsonObject->SetNumberField(
+        TEXT("duration_hr"),
+        RainfallDurationHours
+    );
+
+    JsonObject->SetNumberField(
+        TEXT("simulation_hours"),
+        SimulationHours
+    );
+
+    JsonObject->SetNumberField(
+        TEXT("interval_minutes"),
+        IntervalMinutes
+    );
+
+    JsonObject->SetStringField(
+        TEXT("output_name"),
+        FString::Printf(
+            TEXT("unreal_%s"),
+            *FGuid::NewGuid().ToString(EGuidFormats::Digits)
+        )
+    );
+
+    // JSON 轉字串
+    FString RequestBody;
+
+    TSharedRef<TJsonWriter<>> Writer =
+        TJsonWriterFactory<>::Create(&RequestBody);
+
+    if (!FJsonSerializer::Serialize(JsonObject.ToSharedRef(), Writer))
+    {
+        PredictionStatus = TEXT("JSON serialization failed");
+        return;
+    }
+
+    // 建立非同步 HTTP POST
+    TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request =
+        FHttpModule::Get().CreateRequest();
+
+    Request->SetURL(PredictionAPIURL);
+    Request->SetVerb(TEXT("POST"));
+
+    Request->SetHeader(
+        TEXT("Content-Type"),
+        TEXT("application/json")
+    );
+
+    Request->SetContentAsString(RequestBody);
+
+    // 更新狀態
+    bPredictionInProgress = true;
+    PredictionStatus = TEXT("Sending prediction request...");
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] Sending request: %s"),
+        *RequestBody
+    );
+
+    // 註冊非同步回應函式
+    Request->OnProcessRequestComplete().BindUObject(
+        this,
+        &AGeoTIFFReaderActor::OnPredictionResponse
+    );
+
+    if (!Request->ProcessRequest())
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Failed to start HTTP request");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Failed to start HTTP request.")
+        );
+    }
+}
+
+
+
+void AGeoTIFFReaderActor::OnPredictionResponse(
+    FHttpRequestPtr Request,
+    FHttpResponsePtr Response,
+    bool bWasSuccessful
+)
+{
+    // 1. HTTP 連線檢查
+    if (!bWasSuccessful || !Response.IsValid())
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("HTTP connection failed");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] HTTP connection failed.")
+        );
+
+        return;
+    }
+
+    const int32 StatusCode = Response->GetResponseCode();
+    const FString ResponseBody = Response->GetContentAsString();
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] HTTP Status: %d"),
+        StatusCode
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] Response: %s"),
+        *ResponseBody
+    );
+
+    // 2. 解析 JSON
+    TSharedPtr<FJsonObject> JsonObject;
+
+    TSharedRef<TJsonReader<>> Reader =
+        TJsonReaderFactory<>::Create(ResponseBody);
+
+    if (!FJsonSerializer::Deserialize(Reader, JsonObject) ||
+        !JsonObject.IsValid())
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Invalid JSON response");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Failed to parse JSON response.")
+        );
+
+        return;
+    }
+
+    // 3. HTTP 狀態碼檢查
+    if (StatusCode < 200 || StatusCode >= 300)
+    {
+        bPredictionInProgress = false;
+
+        FString ErrorMessage;
+
+        if (JsonObject->TryGetStringField(
+            TEXT("message"),
+            ErrorMessage
+        ))
+        {
+            PredictionStatus = ErrorMessage;
+        }
+        else
+        {
+            PredictionStatus = FString::Printf(
+                TEXT("HTTP Error: %d"),
+                StatusCode
+            );
+        }
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Request failed: %s"),
+            *PredictionStatus
+        );
+
+        return;
+    }
+
+    // 4. 確認 PINN 預測完成
+    FString APIStatus;
+
+    if (!JsonObject->TryGetStringField(
+        TEXT("status"),
+        APIStatus
+    ) ||
+        APIStatus != TEXT("complete"))
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Prediction did not complete");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Prediction did not complete.")
+        );
+
+        return;
+    }
+
+    // 5. 取得 output_directory
+    FString OutputDirectory;
+
+    if (!JsonObject->TryGetStringField(
+        TEXT("output_directory"),
+        OutputDirectory
+    ) ||
+        OutputDirectory.IsEmpty())
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Missing output directory");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Missing output_directory.")
+        );
+
+        return;
+    }
+
+    // 6. 取得 files.csv
+    const TSharedPtr<FJsonObject>* FilesObject = nullptr;
+
+    if (!JsonObject->TryGetObjectField(
+        TEXT("files"),
+        FilesObject
+    ) ||
+        FilesObject == nullptr ||
+        !FilesObject->IsValid())
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Missing files object");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Missing files object.")
+        );
+
+        return;
+    }
+
+    const TArray<TSharedPtr<FJsonValue>>* CSVArray = nullptr;
+
+    if (!(*FilesObject)->TryGetArrayField(
+        TEXT("csv"),
+        CSVArray
+    ) ||
+        CSVArray == nullptr)
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Missing CSV file list");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Missing files.csv.")
+        );
+
+        return;
+    }
+
+    // 7. 將 JSON CSV 清單轉換成 FString 陣列
+    TArray<FString> CSVFiles;
+
+    for (const TSharedPtr<FJsonValue>& Value : *CSVArray)
+    {
+        if (!Value.IsValid())
+        {
+            continue;
+        }
+
+        FString FilePath;
+
+        if (Value->TryGetString(FilePath))
+        {
+            CSVFiles.Add(FilePath);
+        }
+    }
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] CSV files received: %d"),
+        CSVFiles.Num()
+    );
+
+    // 8. 更新預測資料夾與影格數量
+    if (!LoadPredictionFiles(CSVFiles))
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Failed to load prediction file list");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Failed to load prediction files.")
+        );
+
+        return;
+    }
+
+    // 確認 API 回傳的資料夾與檔案清單一致
+    const FString ExpectedDirectory =
+        FPaths::ConvertRelativePathToFull(OutputDirectory);
+
+    const FString ActualDirectory =
+        FPaths::ConvertRelativePathToFull(PredictionDirectory);
+
+    if (!ExpectedDirectory.Equals(
+        ActualDirectory,
+        ESearchCase::IgnoreCase
+    ))
+    {
+        bPredictionInProgress = false;
+        PredictionStatus = TEXT("Prediction directory mismatch");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Output directory mismatch.")
+        );
+
+        return;
+    }
+
+    // 9. 預測完成，開始載入與播放
+    bPredictionInProgress = false;
+
+    PredictionStatus = TEXT("Prediction completed. Loading frames...");
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] Prediction completed. Starting flood animation.")
+    );
+
+    StartFloodAnimation();
+}
+
+
+// ======================================================
+// Load Prediction Files
+// ======================================================
+
+bool AGeoTIFFReaderActor::LoadPredictionFiles(
+    const TArray<FString>& CSVFiles
+)
+{
+    TArray<FString> FrameFiles;
+
+    // 篩選 frame_*.csv
+    for (const FString& FilePath : CSVFiles)
+    {
+        const FString FileName =
+            FPaths::GetBaseFilename(FilePath);
+
+        const FString Extension =
+            FPaths::GetExtension(FilePath);
+
+        if (!FileName.StartsWith(TEXT("frame_")) ||
+            !Extension.Equals(
+                TEXT("csv"),
+                ESearchCase::IgnoreCase
+            ))
+        {
+            continue;
+        }
+
+        if (!FPaths::FileExists(FilePath))
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[PINN API] CSV file not found: %s"),
+                *FilePath
+            );
+
+            return false;
+        }
+
+        FrameFiles.Add(FilePath);
+    }
+
+    if (FrameFiles.Num() == 0)
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] No frame CSV files found.")
+        );
+
+        return false;
+    }
+
+    // 依檔名排序：frame_000、frame_001、frame_002...
+    FrameFiles.Sort();
+
+    // 確認影格編號連續
+    for (int32 Index = 0; Index < FrameFiles.Num(); Index++)
+    {
+        const FString FileName =
+            FPaths::GetBaseFilename(FrameFiles[Index]);
+
+        const FString ExpectedName =
+            FString::Printf(TEXT("frame_%03d"), Index);
+
+        if (FileName != ExpectedName)
+        {
+            UE_LOG(
+                LogTemp,
+                Error,
+                TEXT("[PINN API] Invalid frame sequence. Expected %s, got %s"),
+                *ExpectedName,
+                *FileName
+            );
+
+            return false;
+        }
+    }
+
+    // 取得新預測資料夾
+    const FString NewDirectory =
+        FPaths::GetPath(FrameFiles[0]);
+
+    if (NewDirectory.IsEmpty())
+    {
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Invalid prediction directory.")
+        );
+
+        return false;
+    }
+
+    PredictionDirectory = NewDirectory;
+    TotalFrameCount = FrameFiles.Num();
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] Prediction directory: %s"),
+        *PredictionDirectory
+    );
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] Total frames: %d"),
+        TotalFrameCount
     );
 
     return true;
 }
 
 
-void AGeoTIFFReaderActor::Tick(float DeltaTime)
+// ======================================================
+// Start Flood Animation
+// ======================================================
+
+void AGeoTIFFReaderActor::StartFloodAnimation()
 {
-    Super::Tick(DeltaTime);
+    // 停止舊動畫
+    GetWorldTimerManager().ClearTimer(
+        AnimationTimerHandle
+    );
+
+    // 從第 0 幀開始
+    CurrentFrameIndex = 0;
+
+    // 載入新預測的第一幀
+    LoadAndGenerateFrame(CurrentFrameIndex);
+
+    if (!bRasterLoaded)
+    {
+        PredictionStatus =
+            TEXT("Failed to load first prediction frame");
+
+        UE_LOG(
+            LogTemp,
+            Error,
+            TEXT("[PINN API] Failed to load initial frame.")
+        );
+
+        return;
+    }
+
+    // 只有一幀時不需要啟動 Timer
+    if (TotalFrameCount <= 1)
+    {
+        PredictionStatus =
+            TEXT("Prediction loaded successfully");
+
+        return;
+    }
+
+    // 檢查播放間隔
+    if (FrameIntervalSeconds <= 0.0f)
+    {
+        FrameIntervalSeconds = 1.0f;
+    }
+
+    // 啟動動畫
+    GetWorldTimerManager().SetTimer(
+        AnimationTimerHandle,
+        this,
+        &AGeoTIFFReaderActor::AdvanceToNextFrame,
+        FrameIntervalSeconds,
+        true
+    );
+
+    PredictionStatus =
+        TEXT("Prediction loaded. Animation playing.");
+
+    UE_LOG(
+        LogTemp,
+        Warning,
+        TEXT("[PINN API] Flood animation started. Frames=%d Interval=%.2f"),
+        TotalFrameCount,
+        FrameIntervalSeconds
+    );
 }
+

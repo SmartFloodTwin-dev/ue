@@ -14,7 +14,10 @@ public class MyProject : ModuleRules
         "CoreUObject",
         "Engine",
         "InputCore",
-        "ProceduralMeshComponent"
+	"ProceduralMeshComponent",
+	"HTTP",
+	"Json",
+	"JsonUtilities"
     });
 
         PrivateDependencyModuleNames.AddRange(
