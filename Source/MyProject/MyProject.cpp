@@ -1,12 +1,15 @@
 
 #include "MyProject.h"
 #include "Modules/ModuleManager.h"
+
+#if PLATFORM_WINDOWS
 #include "Misc/Paths.h"
 #include "HAL/PlatformMisc.h"
 
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <Windows.h>
 #include "Windows/HideWindowsPlatformTypes.h"
+#endif
 
 class FMyProjectModule : public FDefaultGameModuleImpl
 {

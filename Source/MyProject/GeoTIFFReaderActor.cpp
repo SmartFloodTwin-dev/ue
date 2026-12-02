@@ -19,6 +19,18 @@
 
 namespace
 {
+FString ResolveConfiguredDataPath(const FString& Path)
+{
+#if PLATFORM_LINUX
+    if (!Path.IsEmpty() && FPaths::IsRelative(Path))
+    {
+        return FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / Path);
+    }
+#endif
+
+    return Path;
+}
+
 bool ParsePredictionTimestamp(
     const FString& DirectoryName,
     int64& OutTimestamp
@@ -77,6 +89,11 @@ bool ParsePredictionTimestamp(
 
 
 AGeoTIFFReaderActor::AGeoTIFFReaderActor()
+#if PLATFORM_LINUX
+    : UserPredictionsRoot(TEXT("PINN/outputs/minxiong/user_predictions"))
+    , TerrainCSVPath(TEXT("PINN/Minxiong_DEM_Clipped.csv"))
+    , PredictionDirectory(TEXT("PINN/outputs/minxiong/prediction"))
+#endif
 {
     PrimaryActorTick.bCanEverTick = false;
 
@@ -183,7 +200,7 @@ void AGeoTIFFReaderActor::BeginPlay()
         LogTemp,
         Warning,
         TEXT("[PINN Sync] Monitoring started: %s (interval %.2f sec)"),
-        *UserPredictionsRoot,
+        *ResolveConfiguredDataPath(UserPredictionsRoot),
         PollInterval
     );
 }
@@ -240,14 +257,16 @@ bool AGeoTIFFReaderActor::LoadTerrainCSV()
     TerrainWidth = 741;
     TerrainHeight = 480;
 
+    const FString CSVPath = ResolveConfiguredDataPath(TerrainCSVPath);
+
     UE_LOG(
         LogTemp,
         Warning,
         TEXT("[DEM CSV] Path: %s"),
-        *TerrainCSVPath
+        *CSVPath
     );
 
-    if (!FPaths::FileExists(TerrainCSVPath))
+    if (!FPaths::FileExists(CSVPath))
     {
         UE_LOG(
             LogTemp,
@@ -263,7 +282,7 @@ bool AGeoTIFFReaderActor::LoadTerrainCSV()
 
     if (!FFileHelper::LoadFileToString(
         FileContent,
-        *TerrainCSVPath
+        *CSVPath
     ))
     {
         UE_LOG(
@@ -1390,7 +1409,7 @@ void AGeoTIFFReaderActor::LoadAndGenerateFrame(
     // CSV 檔名 frame_000.csv、frame_001.csv ...
     const FString CSVPath =
         FPaths::Combine(
-            PredictionDirectory,
+            ResolveConfiguredDataPath(PredictionDirectory),
             FString::Printf(
                 TEXT("frame_%03d.csv"),
                 FrameIndex
@@ -1818,16 +1837,17 @@ void AGeoTIFFReaderActor::PollLatestPrediction()
         return;
     }
 
+    const FString RootDirectory = ResolveConfiguredDataPath(UserPredictionsRoot);
+
     UE_LOG(
         LogTemp,
         Log,
         TEXT("[PINN Sync] Scanning prediction directory: %s"),
-        *UserPredictionsRoot
+        *RootDirectory
     );
 
     bPredictionScanInProgress = true;
 
-    const FString RootDirectory = UserPredictionsRoot;
     const TWeakObjectPtr<AGeoTIFFReaderActor> WeakThis(this);
 
     Async(
@@ -1991,7 +2011,7 @@ void AGeoTIFFReaderActor::HandlePredictionScanResult(
         TEXT("[PINN Sync] Validating CSV files.")
     );
 
-    const FString RootDirectory = UserPredictionsRoot;
+    const FString RootDirectory = ResolveConfiguredDataPath(UserPredictionsRoot);
     const FString CandidateDirectory = Directory;
     const FString CandidateSignature = FrameSignature;
     const TArray<FString> CandidateFrameFiles = FrameFiles;
@@ -2184,7 +2204,7 @@ void AGeoTIFFReaderActor::HandlePredictionValidationResult(
         PredictionStatus = PreviousStatus;
 
         const FString PreviousFramePath = FPaths::Combine(
-            PreviousDirectory,
+            ResolveConfiguredDataPath(PreviousDirectory),
             FString::Printf(
                 TEXT("frame_%03d.csv"),
                 PreviousFrameIndex
@@ -3203,7 +3223,11 @@ bool AGeoTIFFReaderActor::LoadPredictionFiles(
         return false;
     }
 
+#if PLATFORM_LINUX
+    PredictionDirectory = FPaths::ConvertRelativePathToFull(NewDirectory);
+#else
     PredictionDirectory = NewDirectory;
+#endif
     TotalFrameCount = FrameFiles.Num();
 
     UE_LOG(

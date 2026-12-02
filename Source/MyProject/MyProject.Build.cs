@@ -24,6 +24,11 @@ public class MyProject : ModuleRules
             new string[] { }
         );
 
+        if (Target.Platform != UnrealTargetPlatform.Win64)
+        {
+            return;
+        }
+
         // GDAL third-party directory
         string GDALRoot = Path.GetFullPath(
             Path.Combine(ModuleDirectory, "..", "..", "ThirdParty", "GDAL")

@@ -383,6 +383,36 @@ C:\Users\jeff2\Desktop\PINN\outputs\minxiong\user_predictions
 
 每次 GUI 產生新的預測資料夾，都可以透過相同流程更新 Unreal Engine 的淹水結果。
 
+### 6.4 Linux（x86_64）
+
+使用 Unreal Engine 5.8 與對應的 Linux 工具鏈。專案使用 Vulkan SM6，並直接讀取地形和淹水 CSV。請在專案根目錄執行以下命令，並將 `UE_ROOT` 指向 Unreal Engine 的安裝目錄。[Epic Games Linux 開發指南](https://dev.epicgames.com/documentation/en-us/unreal-engine/linux-development-quickstart-for-unreal-engine?application_version=5.8)
+
+```bash
+UE_ROOT=/path/to/UnrealEngine
+"$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" MyProjectEditor Linux Development \
+  -Project="$PWD/MyProject.uproject"
+"$UE_ROOT/Engine/Binaries/Linux/UnrealEditor" "$PWD/MyProject.uproject" /Game/NewMap
+```
+
+啟動編輯器並按下 Play 前，請依下表放置 DEM CSV 並設定 PINN 的輸出位置。路徑和檔名需符合 Linux 的大小寫。也可以在場景中選取 `GeoTIFFReaderActor`，將這些屬性改成實際的 Linux 絕對路徑。
+
+| Actor 屬性 | Linux 編輯器中的預設路徑（相對於專案根目錄） |
+|---|---|
+| `TerrainCSVPath` | `Saved/PINN/Minxiong_DEM_Clipped.csv` |
+| `UserPredictionsRoot` | `Saved/PINN/outputs/minxiong/user_predictions` |
+| `PredictionDirectory` | `Saved/PINN/outputs/minxiong/prediction` |
+
+Linux 發行版可用 `BuildCookRun` 建置與打包。下例會包含 `NewMap` 和專案預設地圖，並將結果輸出至 `Saved/Packaged`。
+
+```bash
+"$UE_ROOT/Engine/Build/BatchFiles/RunUAT.sh" BuildCookRun \
+  -project="$PWD/MyProject.uproject" -platform=Linux -clientconfig=Development \
+  -map=/Game/NewMap+/Engine/Maps/Templates/OpenWorld \
+  -build -cook -stage -pak -package -archive -archivedirectory="$PWD/Saved/Packaged" -noP4
+```
+
+執行打包後的 `./MyProject.sh /Game/NewMap` 可直接開啟淹水地圖。加上 `-userdir=/path/to/runtime` 可將資料位置指定為 `/path/to/runtime/Saved/PINN`。啟動日誌會顯示 DEM CSV 的完整路徑。
+
 ---
 
 ## 7. Output Log 訊息
