@@ -21,7 +21,7 @@ public class MyProject : ModuleRules
     });
 
         PrivateDependencyModuleNames.AddRange(
-            new string[] { }
+            new string[] { "Slate", "SlateCore" }
         );
 
         if (Target.Platform != UnrealTargetPlatform.Win64)
