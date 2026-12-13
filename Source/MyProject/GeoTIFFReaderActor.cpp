@@ -163,14 +163,13 @@ void AGeoTIFFReaderActor::BeginPlay()
     if (bGenerateTerrain)
     {
         GenerateFullTerrainMesh();
+
+        UE_LOG(
+            LogTemp,
+            Warning,
+            TEXT("[Terrain] Terrain generation completed.")
+        );
     }
-
-    UE_LOG(
-        LogTemp,
-        Warning,
-        TEXT("[Terrain] Terrain generation completed.")
-    );
-
 
     UE_LOG(
         LogTemp,
@@ -1522,6 +1521,11 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
         return;
     }
 
+    // 首末列像元中心的平均位置，所有分塊共用完整水面網格的中線。
+    const double WaterCenterLocalY =
+        (WaterOriginY - CoordinateOriginY +
+         RasterHeight * 0.5 * WaterPixelSizeY) * 100.0;
+
     TArray<FVector> Vertices;
     TArray<int32> Triangles;
 
@@ -1612,6 +1616,11 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
                 LocalPosition
             );
 
+            if (bMirrorWaterY)
+            {
+                LocalPosition.Y = 2.0 * WaterCenterLocalY - LocalPosition.Y;
+            }
+
             const int32 VertexIndex =
                 Vertices.Add(LocalPosition);
 
@@ -1630,6 +1639,10 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
     // ------------------------------------------
 
     int32 TriangleCount = 0;
+
+    // UE 的正面使用順時針繞序；依格距方向決定鏡射後是否交換頂點。
+    const bool bReverseWinding =
+        bMirrorWaterY && WaterPixelSizeX * WaterPixelSizeY > 0.0;
 
     for (int32 Row = 0;
          Row < RegionHeight - 1;
@@ -1667,12 +1680,15 @@ void AGeoTIFFReaderActor::GenerateWaterMesh(
                 continue;
             }
 
-            Triangles.Add(TL);
-            Triangles.Add(BL);
-            Triangles.Add(TR);
+            const int32 FirstDiagonalVertex = bReverseWinding ? TR : BL;
+            const int32 SecondDiagonalVertex = bReverseWinding ? BL : TR;
 
-            Triangles.Add(TR);
-            Triangles.Add(BL);
+            Triangles.Add(TL);
+            Triangles.Add(FirstDiagonalVertex);
+            Triangles.Add(SecondDiagonalVertex);
+
+            Triangles.Add(SecondDiagonalVertex);
+            Triangles.Add(FirstDiagonalVertex);
             Triangles.Add(BR);
 
             TriangleCount += 2;

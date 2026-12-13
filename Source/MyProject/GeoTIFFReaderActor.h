@@ -73,6 +73,13 @@ public:
     )
     TObjectPtr<UMaterialInterface> WaterMaterial;
 
+    UPROPERTY(
+        EditAnywhere,
+        BlueprintReadWrite,
+        Category = "Flood Mesh"
+    )
+    bool bMirrorWaterY = false;
+
 
 protected:
 
