@@ -4,6 +4,13 @@
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
 #include "Async/Async.h"
+#include "Brushes/SlateRoundedBoxBrush.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/World.h"
+#include "Styling/CoreStyle.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/Text/STextBlock.h"
 
 #include "HttpModule.h"
 #include "Interfaces/IHttpRequest.h"
@@ -138,6 +145,7 @@ AGeoTIFFReaderActor::AGeoTIFFReaderActor()
 void AGeoTIFFReaderActor::BeginPlay()
 {
     Super::BeginPlay();
+    AddStatusHUD();
 
     UE_LOG(
         LogTemp,
@@ -215,6 +223,15 @@ void AGeoTIFFReaderActor::EndPlay(
 {
     bPredictionSyncShuttingDown = true;
 
+    if (StatusHUD.IsValid())
+    {
+        if (UGameViewportClient* Viewport = GetWorld()->GetGameViewport())
+        {
+            Viewport->RemoveViewportWidgetContent(StatusHUD.ToSharedRef());
+        }
+        StatusHUD.Reset();
+    }
+
     GetWorldTimerManager().ClearTimer(
         AnimationTimerHandle
     );
@@ -233,6 +250,67 @@ void AGeoTIFFReaderActor::EndPlay(
     );
 
     Super::EndPlay(EndPlayReason);
+}
+
+void AGeoTIFFReaderActor::AddStatusHUD()
+{
+    UGameViewportClient* Viewport = GetWorld()->GetGameViewport();
+    if (!Viewport)
+    {
+        return;
+    }
+
+    static const FSlateRoundedBoxBrush Background(
+        FLinearColor(0.015f, 0.018f, 0.022f, 0.85f),
+        5.0f
+    );
+
+    StatusHUD = SNew(SOverlay)
+        .Visibility(EVisibility::HitTestInvisible)
+        + SOverlay::Slot()
+        .HAlign(HAlign_Left)
+        .VAlign(VAlign_Bottom)
+        .Padding(FMargin(12.0f, 0.0f, 0.0f, 12.0f))
+        [
+            SNew(SBorder)
+            .BorderImage(&Background)
+            .Padding(FMargin(8.0f, 2.0f))
+            [
+                SNew(STextBlock)
+                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 13))
+                .ColorAndOpacity(FLinearColor::White)
+                .Justification(ETextJustify::Left)
+                .Text_UObject(this, &AGeoTIFFReaderActor::GetStatusHUDText)
+            ]
+        ];
+
+    Viewport->AddViewportWidgetContent(StatusHUD.ToSharedRef());
+}
+
+FText AGeoTIFFReaderActor::GetStatusHUDText() const
+{
+    if (!bTerrainLoaded)
+    {
+        return INVTEXT("Status: unavailable");
+    }
+
+    if (bPredictionInProgress ||
+        bPredictionValidationInProgress ||
+        PredictionStablePollCount > 0)
+    {
+        return INVTEXT("Status: loading...");
+    }
+
+    if (GetWorldTimerManager().IsTimerActive(AnimationTimerHandle))
+    {
+        return FText::FromString(FString::Printf(
+            TEXT("Status: playing(%d/%d)"),
+            CurrentFrameIndex + 1,
+            TotalFrameCount
+        ));
+    }
+
+    return INVTEXT("Status: ready");
 }
 
 

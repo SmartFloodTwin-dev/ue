@@ -10,6 +10,8 @@
 #include "Interfaces/IHttpResponse.h"
 #include "GeoTIFFReaderActor.generated.h"
 
+class SWidget;
+
 UCLASS()
 class MYPROJECT_API AGeoTIFFReaderActor : public AActor
 {
@@ -89,7 +91,12 @@ protected:
         const EEndPlayReason::Type EndPlayReason
     ) override;
 
+private:
+    void AddStatusHUD();
+    FText GetStatusHUDText() const;
+    TSharedPtr<SWidget> StatusHUD;
 
+protected:
     // ==================================================
     // DEM CSV Loading
     // ==================================================
