@@ -421,14 +421,28 @@ void AMinxiongVillageBoundaryHUD::DrawBoundaries(float DPIScale)
 
     TArray<FCanvasUVTri> Triangles;
     Triangles.Reserve(Segments.Num() * 2);
-    const float Widths[] = {DefaultLineWidth, HoverLineWidth, SelectionLineWidth};
-    const FLinearColor Colors[] = {DefaultColor, HoverColor, SelectionColor};
+    constexpr float PerimeterLineWidth = 2.5f;
+    const float Widths[] = {PerimeterLineWidth, HoverLineWidth, SelectionLineWidth};
+    const FLinearColor Colors[] = {SelectionColor, HoverColor, SelectionColor};
     const double Margin = FMath::Max3(Widths[0], Widths[1], Widths[2]) / DPIScale;
     for (int32 Style = 0; Style < UE_ARRAY_COUNT(Widths); ++Style)
     {
         for (const FBoundarySegment& Segment : Segments)
         {
-            const int32 SegmentStyle = Segment.BelongsTo(SelectedVillage) ? 2 : (Segment.BelongsTo(HoveredVillage) ? 1 : 0);
+            int32 SegmentStyle = INDEX_NONE;
+            if (Segment.Neighbor == INDEX_NONE)
+            {
+                // The single-owner edges form the township perimeter for Minxiong.
+                SegmentStyle = 0;
+            }
+            else if (Segment.BelongsTo(SelectedVillage))
+            {
+                SegmentStyle = 2;
+            }
+            else if (Segment.BelongsTo(HoveredVillage))
+            {
+                SegmentStyle = 1;
+            }
             if (SegmentStyle != Style)
             {
                 continue;

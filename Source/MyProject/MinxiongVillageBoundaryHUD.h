@@ -17,7 +17,6 @@ public:
     const TArray<FVector>* GetVillageOutline(int32 VillageIndex) const;
     void SetVillageInteraction(int32 HoveredIndex, int32 SelectedIndex, float SelectedLineWidth);
 
-    float GetDefaultLineWidth() const { return DefaultLineWidth; }
     float GetHoverLineWidth() const { return HoverLineWidth; }
 
 protected:
@@ -60,13 +59,7 @@ private:
     static constexpr int32 VillageCount = 28;
 
     UPROPERTY(EditDefaultsOnly, Category = "Village Boundaries", meta = (ClampMin = "0.1"))
-    float DefaultLineWidth = 1.0f;
-
-    UPROPERTY(EditDefaultsOnly, Category = "Village Boundaries", meta = (ClampMin = "0.1"))
     float HoverLineWidth = 2.5f;
-
-    UPROPERTY(EditDefaultsOnly, Category = "Village Boundaries")
-    FLinearColor DefaultColor = FLinearColor(0.12f, 0.12f, 0.12f, 0.25f);
 
     UPROPERTY(EditDefaultsOnly, Category = "Village Boundaries")
     FLinearColor HoverColor = FLinearColor(0.95f, 0.97f, 1.0f, 0.70f);

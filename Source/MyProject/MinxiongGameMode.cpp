@@ -240,8 +240,7 @@ void AMinxiongPlayerController::SelectVillageUnderCursor()
         return;
     }
 
-    const float InitialLineWidth = VillageIndex == HoveredVillage
-        ? BoundaryHUD->GetHoverLineWidth() : BoundaryHUD->GetDefaultLineWidth();
+    const float InitialLineWidth = VillageIndex == HoveredVillage ? BoundaryHUD->GetHoverLineWidth() : 0.0f;
     StartVillageFocus(VillageIndex, InitialLineWidth, VillageFocusSeconds);
 }
 
