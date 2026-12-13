@@ -1,6 +1,7 @@
 #include "MinxiongGameMode.h"
 
 #include "MinxiongVillageBoundaryHUD.h"
+#include "MinxiongWindow.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/InputComponent.h"
 #include "Engine/GameViewportClient.h"
@@ -8,6 +9,7 @@
 #include "Engine/World.h"
 #include "GameFramework/PawnMovementComponent.h"
 #include "SceneView.h"
+#include "UObject/Package.h"
 #include "Widgets/SViewport.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -21,6 +23,49 @@ namespace
 {
 constexpr double VillageViewportFraction = 0.80;
 constexpr double VillageFocusPitch = -89.9;
+
+// Measured from the complete NewMap Landscape2 streaming proxy grid (world cm).
+// The persistent landscape can have no loaded components when the camera initializes.
+const FBox2D OverviewTerrainXY(FVector2D(-727136.345, -414911.753), FVector2D(753136.345, 542911.753));
+constexpr double OverviewGroundZ = 574.0; // Rounded down from the lowest proxy bounds.
+constexpr double OverviewFill = 0.997; // Accommodate integer-pixel window dimensions at the edges.
+
+bool FitLandscapeOverview(const FRotator& Rotation, const FSceneViewProjectionData& Projection, FVector& Location)
+{
+    const FMatrix& Matrix = Projection.ProjectionMatrix;
+    if (!Projection.IsPerspectiveProjection() || Matrix.M[0][0] <= 0.0 || Matrix.M[1][1] <= 0.0)
+    {
+        return false;
+    }
+
+    const FRotationMatrix Basis(Rotation);
+    const FVector Forward = Basis.GetUnitAxis(EAxis::X);
+    const FVector Right = Basis.GetUnitAxis(EAxis::Y);
+    const FVector Up = Basis.GetUnitAxis(EAxis::Z);
+    FBox2D UnitFootprint(ForceInit);
+    for (double X : {-1.0, 1.0})
+    {
+        for (double Y : {-1.0, 1.0})
+        {
+            const FVector Ray = Forward + Right * ((X - Matrix.M[2][0]) / Matrix.M[0][0])
+                + Up * ((Y - Matrix.M[2][1]) / Matrix.M[1][1]);
+            if (Ray.Z >= -UE_DOUBLE_SMALL_NUMBER)
+            {
+                return false;
+            }
+            UnitFootprint += FVector2D(Ray) / -Ray.Z;
+        }
+    }
+
+    // If each corner ray reaches the lowest ground plane inside the landscape, it also
+    // intersects the heightfield above it. Use the largest footprint that fits both axes.
+    const FVector2D FootprintSize = UnitFootprint.GetSize();
+    const FVector2D TerrainSize = OverviewTerrainXY.GetSize();
+    const double Height = FMath::Min(TerrainSize.X / FootprintSize.X, TerrainSize.Y / FootprintSize.Y) * OverviewFill;
+    const FVector2D Center = OverviewTerrainXY.GetCenter() - UnitFootprint.GetCenter() * Height;
+    Location = FVector(Center.X, Center.Y, OverviewGroundZ + Height);
+    return !Location.ContainsNaN();
+}
 
 struct FFitAxis
 {
@@ -184,14 +229,33 @@ void AMinxiongPlayerController::UpdateCameraManager(float DeltaSeconds)
 {
     Super::UpdateCameraManager(DeltaSeconds);
 
-    const APawn* Pawn = GetPawn();
-    if (!OpeningOverview.IsSet() && GetLocalPlayer() && PlayerCameraManager && Pawn && Pawn == GetViewTarget())
+    APawn* Pawn = GetPawn();
+    const ULocalPlayer* LocalPlayer = GetLocalPlayer();
+    if (!OpeningOverview.IsSet() && LocalPlayer && PlayerCameraManager && Pawn && Pawn == GetViewTarget())
     {
-        // Snapshot the first actual camera view of the possessed pawn, before later pans or zooms.
+        // Record the opening composition before later pans or zooms.
         FCameraPose Pose;
         PlayerCameraManager->GetCameraViewPoint(Pose.Location, Pose.Rotation);
         if (!Pose.Location.ContainsNaN() && !Pose.Rotation.ContainsNaN())
         {
+            if (UWorld::RemovePIEPrefix(GetWorld()->GetOutermost()->GetName()) == TEXT("/Game/NewMap"))
+            {
+                FMinimalViewInfo View = PlayerCameraManager->GetCameraCacheView();
+                const FIntRect ReferenceView(0, 0, MinxiongWindow::AspectWidth, MinxiongWindow::AspectHeight);
+                FSceneViewProjectionData Projection;
+                Projection.SetViewRectangle(ReferenceView);
+                FMinimalViewInfo::CalculateProjectionMatrixGivenViewRectangle(
+                    View, LocalPlayer->AspectRatioAxisConstraint, ReferenceView, Projection);
+
+                FVector OverviewLocation;
+                if (FitLandscapeOverview(Pose.Rotation, Projection, OverviewLocation))
+                {
+                    Pawn->SetActorLocation(Pawn->GetActorLocation() + OverviewLocation - Pose.Location,
+                        false, nullptr, ETeleportType::TeleportPhysics);
+                    Super::UpdateCameraManager(0.0f);
+                    PlayerCameraManager->GetCameraViewPoint(Pose.Location, Pose.Rotation);
+                }
+            }
             OpeningOverview = Pose;
         }
     }
@@ -388,6 +452,53 @@ AMinxiongGameMode::AMinxiongGameMode()
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMinxiongLandscapeOverviewFitTest, "MyProject.Minxiong.LandscapeOverviewFit",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMinxiongLandscapeOverviewFitTest::RunTest(const FString& Parameters)
+{
+    const FRotator Rotation(-89.9, -90.0, 0.0);
+    const FMatrix ViewRotation = FInverseRotationMatrix(Rotation) * FMatrix(
+        FPlane(0, 0, 1, 0), FPlane(1, 0, 0, 0), FPlane(0, 1, 0, 0), FPlane(0, 0, 0, 1));
+    const FIntPoint Aspect(MinxiongWindow::AspectWidth, MinxiongWindow::AspectHeight);
+
+    FSceneViewProjectionData Projection;
+    Projection.ProjectionMatrix = FReversedZPerspectiveMatrix(UE_DOUBLE_PI * 0.25, Aspect.X, Aspect.Y, 10.0);
+    FVector Location;
+    if (!TestTrue(TEXT("The overview fits from the NewMap opening rotation"), FitLandscapeOverview(Rotation, Projection, Location)))
+    {
+        return false;
+    }
+
+    // Keep the calibrated pose while the viewport size changes, including pixel rounding.
+    const FIntPoint Small = Aspect * 30;
+    for (const FIntPoint Size : {Small, Aspect * 80, Aspect * 120,
+        Small + FIntPoint(1, 0), Small + FIntPoint(0, 1), Small - FIntPoint(1, 0), Small - FIntPoint(0, 1)})
+    {
+        const FIntRect View(0, 0, Size.X, Size.Y);
+        Projection.SetViewRectangle(View);
+        Projection.ProjectionMatrix = FReversedZPerspectiveMatrix(UE_DOUBLE_PI * 0.25, Size.X, Size.Y, 10.0);
+        Projection.ViewOrigin = Location;
+        Projection.ViewRotationMatrix = ViewRotation;
+        const FMatrix Inverse = Projection.ComputeViewProjectionMatrix().Inverse();
+
+        FBox2D Footprint(ForceInit);
+        for (const FVector2D Screen : {FVector2D(0, 0), FVector2D(Size.X, 0), FVector2D(0, Size.Y), FVector2D(Size)})
+        {
+            FVector Origin;
+            FVector Direction;
+            FSceneView::DeprojectScreenToWorld(Screen, View, Inverse, Origin, Direction);
+            const FVector2D Hit(Origin + Direction * ((OverviewGroundZ - Origin.Z) / Direction.Z));
+            TestTrue(TEXT("Each viewport corner lands on the terrain"), OverviewTerrainXY.IsInside(Hit));
+            Footprint += Hit;
+        }
+
+        const FVector2D SizeRatio = Footprint.GetSize() / OverviewTerrainXY.GetSize();
+        TestTrue(TEXT("The overview uses at least 99% of each terrain axis"), SizeRatio.X > 0.99 && SizeRatio.Y > 0.99);
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMinxiongVillageCameraFitTest, "MyProject.Minxiong.VillageCameraFit",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

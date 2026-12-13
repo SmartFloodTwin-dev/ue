@@ -21,8 +21,15 @@ public class MyProject : ModuleRules
     });
 
         PrivateDependencyModuleNames.AddRange(
-            new string[] { "Slate", "SlateCore", "Landscape", "RenderCore" }
+            new string[] { "ApplicationCore", "Slate", "SlateCore", "Landscape", "RenderCore" }
         );
+        PrivateIncludePathModuleNames.Add("MinxiongWindowStartup");
+
+        if (Target.IsInPlatformGroup(UnrealPlatformGroup.Linux))
+        {
+            // Use the SDL instance already initialized by ApplicationCore.
+            PrivateIncludePathModuleNames.Add("SDL3");
+        }
 
         RuntimeDependencies.Add(
             "$(ProjectDir)/Content/Minxiong/VillageBoundaries.json", StagedFileType.UFS

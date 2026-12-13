@@ -11,6 +11,11 @@
 			"AdditionalDependencies": [
 				"Engine"
 			]
+		},
+		{
+			"Name": "MinxiongWindowStartup",
+			"Type": "RuntimeNoCommandlet",
+			"LoadingPhase": "PostSplashScreen"
 		}
 	],
 	"Plugins": [
