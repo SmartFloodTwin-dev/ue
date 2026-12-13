@@ -21,7 +21,11 @@ public class MyProject : ModuleRules
     });
 
         PrivateDependencyModuleNames.AddRange(
-            new string[] { "Slate", "SlateCore" }
+            new string[] { "Slate", "SlateCore", "Landscape", "RenderCore" }
+        );
+
+        RuntimeDependencies.Add(
+            "$(ProjectDir)/Content/Minxiong/VillageBoundaries.json", StagedFileType.UFS
         );
 
         if (Target.Platform != UnrealTargetPlatform.Win64)
